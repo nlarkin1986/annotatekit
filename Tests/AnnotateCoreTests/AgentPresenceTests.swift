@@ -38,6 +38,7 @@ import Testing
 
         try Self.age(output.appendingPathComponent(AgentPresenceFile.fileName), by: AgentPresenceFile.staleAfter + 5)
         #expect(AgentPresenceFile.read(in: output) == nil)
+        #expect(AgentPresenceFile.readLastKnown(in: output)?.agent == "Claude Code")
 
         try AgentPresenceFile.write(nil, in: output)
         #expect(!FileManager.default.fileExists(atPath: output.appendingPathComponent(AgentPresenceFile.fileName).path))

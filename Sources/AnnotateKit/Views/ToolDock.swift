@@ -133,6 +133,17 @@ struct TopToolDock: View {
 
     // MARK: T3 Route Selector
 
+    private var t3DotColor: Color {
+        switch controller.agentLink {
+        case .active:
+            controller.t3Target.mode == .newThread ? AnnotateStyle.action : ReviewHintLine.connectedColor
+        case .resyncing:
+            ConnectionDot.resyncingColor
+        case .offline:
+            ReviewHintLine.offlineColor
+        }
+    }
+
     private func t3RouteButton(context: T3Context) -> some View {
         Button {
             withAnimation(Self.pickerAnimation) {
@@ -141,7 +152,7 @@ struct TopToolDock: View {
         } label: {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(controller.t3Target.mode == .newThread ? AnnotateStyle.action : ReviewHintLine.connectedColor)
+                    .fill(t3DotColor)
                     .frame(width: 7, height: 7)
                 Text("T3")
                     .font(.system(size: 12, weight: .bold))

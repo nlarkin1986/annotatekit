@@ -44,6 +44,21 @@ import Testing
         #expect(Self.resolve(nil, intro: false) == .offline)
     }
 
+    @Test("while resyncing with no fresh presence yet, resolves to resyncing instead of offline")
+    func resyncingLinkResolvesToResyncing() {
+        let named = ReviewHint.resolve(.init(agent: nil, isIntro: false, link: .resyncing, lastKnownAgent: "T3 Code"))
+        #expect(named == .resyncing(agent: "T3 Code"))
+        #expect(named.dot == .resyncing)
+        #expect(named.actionTitle == OverlayChrome.sendTitle)
+        #expect(named.headline.contains("T3 Code"))
+        #expect(!named.showsElapsed)
+
+        let unnamed = ReviewHint.resolve(.init(agent: nil, isIntro: false, link: .resyncing))
+        #expect(unnamed == .resyncing(agent: nil))
+        #expect(unnamed.dot == .resyncing)
+        #expect(unnamed.actionTitle == OverlayChrome.sendTitle)
+    }
+
     @Test("after the intro an agent resolves to connected, carrying the agent's name and mode",
           arguments: [AgentPresence.Mode.push, .pull])
     func agentIsConnected(mode: AgentPresence.Mode) {

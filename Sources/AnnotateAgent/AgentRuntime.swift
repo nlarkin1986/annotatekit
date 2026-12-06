@@ -29,6 +29,7 @@ public actor AgentRuntime {
             group.addTask { await self.heartbeatLoop() }
             group.addTask { await self.mirrorLoop() }
         }
+        await mirror?.stop()
         stop()
     }
 
@@ -67,7 +68,7 @@ public actor AgentRuntime {
     private func mirrorLoop() async {
         guard let mirror else { return }
         while !Task.isCancelled {
-            if isHub { await mirror.tick() }
+            if isHub { await mirror.tickLive() }
             try? await Task.sleep(for: .seconds(1))
         }
     }

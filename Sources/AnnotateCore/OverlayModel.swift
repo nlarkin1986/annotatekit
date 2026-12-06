@@ -146,6 +146,8 @@ public enum ReviewHint: Equatable, Sendable {
     case gestures
     /// Figma 9272:17134: "Claude connected", green dot. The pull mode has no frame (derived).
     case connected(agent: String, mode: AgentPresence.Mode)
+    /// Checking or catching up on a late heartbeat (e.g. just launched or brief Wi-Fi lag).
+    case resyncing(agent: String? = nil)
     /// Figma 9272:17228: "No agent connected · Notes will be saved", red dot, and the
     /// action reads Save.
     case offline
@@ -159,6 +161,8 @@ public enum ReviewHint: Equatable, Sendable {
     public enum Dot: Equatable, Sendable {
         /// Green (Figma 9272:17214).
         case connected
+        /// Yellow: checking connection or catching up on a late heartbeat.
+        case resyncing
         /// Red (Figma 9272:17308).
         case offline
         /// The agent is waiting on the user (an open question). No Figma frame (derived): neither
@@ -177,27 +181,48 @@ public enum ReviewHint: Equatable, Sendable {
         public var notes: Int
         /// How many of them are written into it so far ("Sending notes · 1/4").
         public var written: Int
+        /// Current link health from `AgentLink.resolve`; when `.resyncing` with no fresh presence yet,
+        /// shows a calm reconnecting state instead of an alarming offline banner.
+        public var link: AgentLink?
+        /// Last known agent name (from a prior heartbeat or T3 context) to display while resyncing.
+        public var lastKnownAgent: String?
 
-        public init(agent: AgentPresence?, isIntro: Bool, delivery: DeliveryStage? = nil, notes: Int = 0, written: Int = 0) {
+        public init(
+            agent: AgentPresence?,
+            isIntro: Bool,
+            delivery: DeliveryStage? = nil,
+            notes: Int = 0,
+            written: Int = 0,
+            link: AgentLink? = nil,
+            lastKnownAgent: String? = nil
+        ) {
             self.agent = agent
             self.isIntro = isIntro
             self.delivery = delivery
             self.notes = notes
             self.written = written
+            self.link = link
+            self.lastKnownAgent = lastKnownAgent
         }
     }
 
     /// A tracked Send → `.delivery`, ahead of everything: the user just acted and wants to see what
     /// happened to it. With no agent connected the subject still reads "Agent" (`displayName("")`).
-    /// Otherwise the intro → `.gestures`, whoever listens. After it: agent → `.connected`, none →
-    /// `.offline`, and the line follows the connection from then on.
+    /// Otherwise the intro → `.gestures`, whoever listens. After it: agent → `.connected`,
+    /// resyncing link → `.resyncing`, none → `.offline`, and the line follows the connection from then on.
     public static func resolve(_ inputs: Inputs) -> ReviewHint {
         if let stage = inputs.delivery {
-            return .delivery(stage, agent: displayName(inputs.agent?.agent ?? ""), notes: inputs.notes, written: inputs.written)
+            let name = inputs.agent?.agent ?? inputs.lastKnownAgent ?? ""
+            return .delivery(stage, agent: displayName(name), notes: inputs.notes, written: inputs.written)
         }
         if inputs.isIntro { return .gestures }
-        guard let presence = inputs.agent else { return .offline }
-        return .connected(agent: presence.agent, mode: presence.mode)
+        if let presence = inputs.agent {
+            return .connected(agent: presence.agent, mode: presence.mode)
+        }
+        if inputs.link == .resyncing {
+            return .resyncing(agent: inputs.lastKnownAgent)
+        }
+        return .offline
     }
 
     /// Seconds the gestures hint shows after annotate mode opens, before the line settles on the
@@ -242,6 +267,11 @@ public enum ReviewHint: Equatable, Sendable {
         case .connected(let agent, .pull):
             // A pull agent reads sessions only when asked, matching `AgentPresence.accessibilityDescription`
             return ("\(Self.displayName(agent)) connected", "Checks when asked")
+        case .resyncing(let agent):
+            if let agent, !agent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return ("Reconnecting to \(Self.displayName(agent))…", nil)
+            }
+            return ("Checking agent connection…", nil)
         case .offline:
             // Figma 9276:28048 / 9276:28049 states, rewritten copy
             return ("No agent connected", "Notes will be saved")
@@ -295,6 +325,7 @@ public enum ReviewHint: Equatable, Sendable {
         switch self {
         case .gestures: nil
         case .connected: .connected
+        case .resyncing: .resyncing
         case .offline: .offline
         case .delivery(let stage, _, _, _):
             switch stage {
@@ -311,7 +342,7 @@ public enum ReviewHint: Equatable, Sendable {
     public var showsElapsed: Bool {
         switch self {
         case .delivery(let stage, _, _, _): !stage.isFinal
-        case .gestures, .connected, .offline: false
+        case .gestures, .connected, .resyncing, .offline: false
         }
     }
 
@@ -338,7 +369,7 @@ public enum ReviewHint: Equatable, Sendable {
     public var actionTitle: String {
         switch self {
         case .offline, .delivery(.noAgent, _, _, _): OverlayChrome.saveTitle
-        case .gestures, .connected, .delivery: OverlayChrome.sendTitle
+        case .gestures, .connected, .resyncing, .delivery: OverlayChrome.sendTitle
         }
     }
 

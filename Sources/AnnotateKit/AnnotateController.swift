@@ -270,6 +270,14 @@ final class AnnotateController {
     /// The latest Send's write completion; a newer Send cancels it so a stale outcome is dropped.
     @ObservationIgnored private var deliveryWrite: Task<Void, Never>?
     @ObservationIgnored private var presenceTask: Task<Void, Never>?
+    /// Most recently observed agent presence (even if `agent.json` temporarily went stale), used to
+    /// keep the agent's name during resyncing and when live `status.json` updates prove connectivity.
+    @ObservationIgnored private var lastKnownAgent: AgentPresence?
+    /// Last time a live `status.json` update arrived from the Mac bridge during this app session.
+    @ObservationIgnored private var lastLiveStatusAt: Date?
+    /// Last time the app launched or entered foreground; gives `DeviceMirror` a brief catch-up window
+    /// on physical devices before flipping from `.resyncing` to `.offline`.
+    @ObservationIgnored private var foregroundedAt = Date()
     /// Clears `isIntro` after the hold; a new start cancels it so the hold restarts.
     @ObservationIgnored private var introTask: Task<Void, Never>?
     @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
@@ -362,6 +370,7 @@ final class AnnotateController {
         freezeScreen()
         isActive = true
         startIntro()
+        refreshPresenceNow()
         observeKeyboard()
         window?.activate()
         warmUpAccessibility()
@@ -1249,13 +1258,10 @@ final class AnnotateController {
                 self.clearDelivery(ifStill: .notSaved, after: LauncherStatus.finalHold)
                 return
             }
-            if self.agent == nil {
-                // Nothing is listening: say so now rather than after `unclaimedAfter`. Tracking still
-                // runs, so an agent that connects in time picks it up and narrates over this.
-                self.delivery = .noAgent
-                self.lastSendStage = .noAgent
-                self.clearDelivery(ifStill: .noAgent, after: LauncherStatus.finalHold)
-            }
+            // Keep `.sent` while `trackDelivery` polls `status.json` and `agent.json` for a brief
+            // grace window, so a momentary Wi-Fi heartbeat lag never flashes "No agent connected"
+            // on a note that is actively being delivered to the Mac bridge.
+            self.refreshPresenceNow()
             self.trackDelivery(id: job.sessionID, in: job.outputDirectory)
         }
     }
@@ -1372,7 +1378,9 @@ final class AnnotateController {
             isIntro: isIntro,
             delivery: delivery,
             notes: lastSend?.pins.count ?? 0,
-            written: notesWritten
+            written: notesWritten,
+            link: agentLink,
+            lastKnownAgent: lastKnownAgent?.agent ?? (t3Context != nil ? "T3 Code" : nil)
         ))
     }
 
@@ -1863,6 +1871,13 @@ final class AnnotateController {
     /// presumed gone, and a stuck non-final stage is cleared so the pill shows pending pins again.
     nonisolated static let deliveryTrackingLimit: TimeInterval = 3600
 
+    /// Grace period after Send before declaring `.noAgent` when offline, giving `DeviceMirror` time
+    /// to pick up the bundle over Wi-Fi if a heartbeat was briefly delayed.
+    nonisolated static let noAgentGrace: TimeInterval = 5
+    /// Grace window on physical devices right after launch/foreground so a stale `agent.json` from a
+    /// prior run stays `.resyncing` instead of flashing red while `DeviceMirror` pushes a fresh one.
+    nonisolated static let foregroundCatchupGrace: TimeInterval = 8
+
     /// Polls status.json written by the receiving agent; the launcher pill narrates each stage.
     private func trackDelivery(id: String, in output: URL) {
         deliveryTask?.cancel()
@@ -1871,7 +1886,7 @@ final class AnnotateController {
             // Deduped on the mapped stage, not the state: repeated `working` notes carry new messages
             var lastStage: DeliveryStage?
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .milliseconds(500))
                 guard let self, !Task.isCancelled else { return }
                 let elapsed = Date().timeIntervalSince(started)
                 // Checked for every status, so an agent that died mid-work doesn't pin the pill forever
@@ -1879,20 +1894,30 @@ final class AnnotateController {
                     if self.delivery?.isFinal == false { self.delivery = nil }
                     return
                 }
-                // A file read and JSON decode, every second for up to an hour: off the main actor
+                // A file read and JSON decode off the main actor
                 let read = await Task.detached(priority: .utility) {
                     SessionInbox.readStatus(id: id, in: output)
                 }.value
                 // A newer Send cancels this loop; a status read for the old one mustn't narrate over it
                 guard !Task.isCancelled else { return }
                 guard let status = read else {
-                    // Nobody picked it up: say so briefly, then go back to idle. Polling goes on,
-                    // because a watcher started late still claims the bundle.
-                    if elapsed > self.options.unclaimedAfter, case .sent = self.delivery {
+                    if elapsed >= Self.noAgentGrace, self.agent == nil, self.agentLink == .offline,
+                       case .sent = self.delivery {
+                        self.delivery = .noAgent
+                        self.lastSendStage = .noAgent
+                        self.clearDelivery(ifStill: .noAgent, after: LauncherStatus.finalHold)
+                    } else if elapsed > self.options.unclaimedAfter, case .sent = self.delivery {
+                        // Nobody picked it up: say so briefly, then go back to idle. Polling goes on,
+                        // because a watcher started late still claims the bundle.
                         self.delivery = .unclaimed
                         self.clearDelivery(ifStill: .unclaimed, after: LauncherStatus.unclaimedHold)
                     }
                     continue
+                }
+                // Receiving a live status.json update proves the Mac bridge is actively communicating
+                // with this device even if an `agent.json` copy lagged slightly behind.
+                if Date().timeIntervalSince(status.updatedAt) <= AgentPresenceFile.staleAfter || elapsed >= 0.4 {
+                    self.recordLiveStatusActivity()
                 }
                 // Per-pin reports land whether or not the stage moved: a resolve doesn't change it
                 if self.lastSend?.sessionID == id {
@@ -1905,7 +1930,7 @@ final class AnnotateController {
                 )
                 guard stage != lastStage else { continue }
                 lastStage = stage
-                // A status that lands while "not picked up" is still showing replaces it
+                // A status that lands while "not picked up" or "noAgent" is still showing replaces it
                 self.deliveryHold?.cancel()
                 self.deliveryHold = nil
                 self.delivery = stage
@@ -1917,6 +1942,20 @@ final class AnnotateController {
                     return
                 }
             }
+        }
+    }
+
+    private func recordLiveStatusActivity() {
+        lastLiveStatusAt = Date()
+        if agent == nil {
+            let fallback = lastKnownAgent
+                ?? (t3Context != nil ? AgentPresence(agent: "T3 Code", mode: .push, via: "t3") : nil)
+                ?? AgentPresence(agent: "Agent", mode: .push, via: "bridge")
+            agent = fallback
+            lastKnownAgent = fallback
+        }
+        if agentLink != .active {
+            agentLink = .active
         }
     }
 
@@ -1966,43 +2005,96 @@ final class AnnotateController {
 
     // MARK: Presence
 
+    private struct PresenceSnapshot: Sendable {
+        var presence: AgentPresence?
+        var lastKnown: AgentPresence?
+        var age: TimeInterval?
+        var t3: T3Context?
+    }
+
     /// Reads `agent.json` every `AgentPresenceFile.interval` while the app is in the foreground. On a
     /// device it also rewrites `app.json`, which tells the Mac this build is open (so it polls
     /// quickly) and which checkout it came from. Two tiny files, off the main thread.
     private func startPresence() {
         guard presenceTask == nil else { return }
+        foregroundedAt = Date()
         let output = outputDirectory()
         let beacon = projectRoot == nil
             ? AppBeacon(bundleID: Bundle.main.bundleIdentifier, installFile: callerFile)
             : nil
         presenceTask = Task { [weak self] in
             while !Task.isCancelled {
-                let (presence, age, t3) = await Task.detached(priority: .utility) { () -> (AgentPresence?, TimeInterval?, T3Context?) in
-                    if let beacon, let data = try? AnnotationSession.encoder.encode(beacon) {
-                        try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-                        try? data.write(to: output.appendingPathComponent(AgentPresenceFile.appFile), options: .atomic)
-                    }
-                    return (
-                        AgentPresenceFile.read(in: output),
-                        AgentPresenceFile.heartbeatAge(in: output),
-                        T3Context.read(in: output)
-                    )
-                }.value
+                let snapshot = await Self.readPresenceSnapshot(output: output, beacon: beacon)
                 guard let self, !Task.isCancelled else { return }
-                // Not `!=`: `updatedAt` moves with every heartbeat, so that reassigned `agent` every few
-                // seconds and redrew the pill, hint line and sheets while idle
-                if !Self.isSamePresence(self.agent, presence) {
-                    self.agent = presence
-                }
-                if !Self.isSameT3Context(self.t3Context, t3) {
-                    self.t3Context = t3
-                }
-                let link = AgentLink.resolve(hasRead: true, presence: presence, heartbeatAge: age)
-                if self.agentLink != link {
-                    self.agentLink = link
-                }
+                self.applyPresence(snapshot)
                 try? await Task.sleep(for: .seconds(AgentPresenceFile.interval))
             }
+        }
+    }
+
+    /// One-shot beacon write and presence read (called when entering annotate mode, becoming active,
+    /// or tapping Send) so connectivity reflects immediately without waiting for the 3s loop tick.
+    private func refreshPresenceNow() {
+        let output = outputDirectory()
+        let beacon = projectRoot == nil
+            ? AppBeacon(bundleID: Bundle.main.bundleIdentifier, installFile: callerFile)
+            : nil
+        Task { [weak self] in
+            let snapshot = await Self.readPresenceSnapshot(output: output, beacon: beacon)
+            guard let self else { return }
+            self.applyPresence(snapshot)
+        }
+    }
+
+    private static func readPresenceSnapshot(output: URL, beacon: AppBeacon?) async -> PresenceSnapshot {
+        await Task.detached(priority: .utility) {
+            if let beacon, let data = try? AnnotationSession.encoder.encode(beacon) {
+                try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                try? data.write(to: output.appendingPathComponent(AgentPresenceFile.appFile), options: .atomic)
+            }
+            return PresenceSnapshot(
+                presence: AgentPresenceFile.read(in: output),
+                lastKnown: AgentPresenceFile.readLastKnown(in: output),
+                age: AgentPresenceFile.heartbeatAge(in: output),
+                t3: T3Context.read(in: output)
+            )
+        }.value
+    }
+
+    private func applyPresence(_ snapshot: PresenceSnapshot) {
+        if let lastKnown = snapshot.lastKnown {
+            lastKnownAgent = lastKnown
+        }
+        if !Self.isSameT3Context(self.t3Context, snapshot.t3) {
+            self.t3Context = snapshot.t3
+        }
+
+        let now = Date()
+        var effectivePresence = snapshot.presence
+        var effectiveLink = AgentLink.resolve(hasRead: true, presence: snapshot.presence, heartbeatAge: snapshot.age)
+
+        if effectivePresence == nil {
+            if let liveAt = lastLiveStatusAt, now.timeIntervalSince(liveAt) <= AgentPresenceFile.staleAfter {
+                // Live status.json updates arrived recently; keep showing active while agent.json catches up.
+                effectivePresence = lastKnownAgent
+                    ?? (t3Context != nil ? AgentPresence(agent: "T3 Code", mode: .push, via: "t3") : nil)
+                effectiveLink = .active
+            } else if projectRoot == nil,
+                      (lastKnownAgent != nil || t3Context != nil),
+                      now.timeIntervalSince(foregroundedAt) < Self.foregroundCatchupGrace {
+                // Just launched or returned to foreground on a physical device; wait briefly for
+                // DeviceMirror to notice app.json and push a fresh agent.json before flashing offline.
+                effectiveLink = .resyncing
+            }
+        }
+
+        // Not `!=`: `updatedAt` moves with every heartbeat, so that reassigned `agent` every few
+        // seconds and redrew the pill, hint line and sheets while idle
+        if !Self.isSamePresence(self.agent, effectivePresence) {
+            self.agent = effectivePresence
+        }
+        if self.agentLink != effectiveLink {
+            self.agentLink = effectiveLink
         }
     }
 
@@ -2053,7 +2145,11 @@ final class AnnotateController {
             },
             // Back from the app switcher or a system alert, the screen may have changed meanwhile
             center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.resumePlacementChecks() }
+                MainActor.assumeIsolated {
+                    self?.foregroundedAt = Date()
+                    self?.refreshPresenceNow()
+                    self?.resumePlacementChecks()
+                }
             },
             // Inactive or in the background, every check would be skipped: rest the loop instead
             center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in

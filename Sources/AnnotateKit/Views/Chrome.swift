@@ -636,6 +636,7 @@ struct ReviewHintLine: View {
     private static func color(for dot: ReviewHint.Dot) -> Color {
         switch dot {
         case .connected: connectedColor
+        case .resyncing: ConnectionDot.resyncingColor
         case .offline: offlineColor
         case .attention: attentionColor
         }

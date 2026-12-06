@@ -288,6 +288,151 @@ struct Checkout {
         ]
         #expect(DeviceMirror.completeSessionIDs(in: files) == ["20261028-235959-cccc", "20261029-010101-aaaa"])
     }
+
+    @Test func skipsUnreachableDevicesDuringDiscovery() async throws {
+        final class ReachabilityBridge: DeviceBridge, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var queriedDevices: [String] = []
+            func devices() async throws -> [RemoteDevice] {
+                [
+                    RemoteDevice(id: "alive", name: "Active iPhone", isReachable: true),
+                    RemoteDevice(id: "dead", name: "Offline iPhone", isReachable: false)
+                ]
+            }
+            func developerApps(on device: String) async throws -> [String] {
+                lock.withLock { queriedDevices.append(device) }
+                return []
+            }
+            func files(on device: String, app: String, path: String) async throws -> [RemoteFile] { [] }
+            func copy(from path: String, on device: String, app: String, to local: URL) async throws {}
+            func copy(_ local: URL, to path: String, on device: String, app: String) async throws {}
+        }
+
+        let checkout = try Checkout()
+        defer { checkout.remove() }
+        let bridge = ReachabilityBridge()
+        let mirror = DeviceMirror(outputDirectory: checkout.output, cutoffID: "", bridge: bridge, projectBundleIDs: [])
+        await mirror.tick()
+        #expect(bridge.queriedDevices == ["alive"])
+    }
+
+    @Test func warmProjectAppBacksOffOnFailures() async throws {
+        let checkout = try Checkout()
+        defer { checkout.remove() }
+        let bridge = FakeBridge(apps: [Self.app])
+        let mirror = Self.mirror(checkout, bridge, bundleIDs: [Self.app])
+        let start = Date()
+        // First poll fails (misses=1 -> 6s backoff), second poll at +3s skipped, +7s runs (misses=2 -> 12s backoff)
+        for offset in [0, 3, 7, 13, 20] as [TimeInterval] {
+            await mirror.tick(now: start.addingTimeInterval(offset))
+        }
+        #expect(bridge.listed == [Self.app, Self.app, Self.app])
+    }
+
+    @Test func failedPresenceCopyRetriesOnNextTick() async throws {
+        final class FlakyPresenceBridge: DeviceBridge, @unchecked Sendable {
+            let inner: FakeBridge
+            private let lock = NSLock()
+            private var failNextPresence = true
+            init(inner: FakeBridge) { self.inner = inner }
+            func devices() async throws -> [RemoteDevice] { try await inner.devices() }
+            func developerApps(on device: String) async throws -> [String] { try await inner.developerApps(on: device) }
+            func files(on device: String, app: String, path: String) async throws -> [RemoteFile] {
+                try await inner.files(on: device, app: app, path: path)
+            }
+            func copy(from path: String, on device: String, app: String, to local: URL) async throws {
+                try await inner.copy(from: path, on: device, app: app, to: local)
+            }
+            func copy(_ local: URL, to path: String, on device: String, app: String) async throws {
+                if path.hasSuffix(AgentPresenceFile.fileName) {
+                    let shouldFail = lock.withLock { () -> Bool in
+                        let v = failNextPresence
+                        failNextPresence = false
+                        return v
+                    }
+                    if shouldFail { throw CocoaError(.fileWriteUnknown) }
+                }
+                try await inner.copy(local, to: path, on: device, app: app)
+            }
+        }
+
+        let checkout = try Checkout()
+        defer { checkout.remove() }
+        let inner = FakeBridge(apps: [Self.app])
+        inner.put(
+            try AnnotationSession.encoder.encode(AppBeacon(bundleID: Self.app, installFile: checkout.installFile)),
+            at: "\(DeviceMirror.remoteRoot)/app.json",
+            app: Self.app
+        )
+        try AgentPresenceFile.write(AgentPresence(agent: "T3 Code", mode: .push, via: "t3"), in: checkout.output)
+        let flaky = FlakyPresenceBridge(inner: inner)
+        let mirror = DeviceMirror(outputDirectory: checkout.output, cutoffID: "", bridge: flaky, projectBundleIDs: [Self.app])
+        let t0 = Date()
+        await mirror.tick(now: t0)
+        #expect(inner.file("\(DeviceMirror.remoteRoot)/agent.json", app: Self.app) == nil)
+        // Only 1 second later (< presenceInterval): because the first copy failed, it retries immediately.
+        await mirror.tick(now: t0.addingTimeInterval(1))
+        #expect(inner.file("\(DeviceMirror.remoteRoot)/agent.json", app: Self.app) != nil)
+    }
+
+    @Test func slowDeviceNeverBlocksFastDeviceInLiveMode() async throws {
+        final class TwoDeviceBridge: DeviceBridge, @unchecked Sendable {
+            private let lock = NSLock()
+            private var containers: [String: [String: (data: Data, modified: Date)]] = [:]
+            let app: String
+            init(app: String) { self.app = app }
+            func put(_ data: Data, at path: String, device: String) {
+                lock.withLock { containers["\(device)/\(app)", default: [:]][path] = (data, Date()) }
+            }
+            func file(_ path: String, device: String) -> Data? {
+                lock.withLock { containers["\(device)/\(app)"]?[path]?.data }
+            }
+            func devices() async throws -> [RemoteDevice] {
+                [RemoteDevice(id: "slow", name: "Sleeping iPhone"), RemoteDevice(id: "fast", name: "Active iPhone")]
+            }
+            func developerApps(on device: String) async throws -> [String] { [app] }
+            func files(on device: String, app: String, path: String) async throws -> [RemoteFile] {
+                if device == "slow" {
+                    try? await Task.sleep(for: .milliseconds(800))
+                    throw CocoaError(.fileReadUnknown)
+                }
+                let entries = lock.withLock { containers["\(device)/\(app)"] ?? [:] }
+                let prefix = path + "/"
+                let matching = entries.filter { $0.key.hasPrefix(prefix) }
+                guard !matching.isEmpty else { throw CocoaError(.fileNoSuchFile) }
+                return matching.map { RemoteFile(path: String($0.key.dropFirst(prefix.count)), modified: $0.value.modified) }
+            }
+            func copy(from path: String, on device: String, app: String, to local: URL) async throws {
+                guard let data = file(path, device: device) else { throw CocoaError(.fileNoSuchFile) }
+                try data.write(to: local)
+            }
+            func copy(_ local: URL, to path: String, on device: String, app: String) async throws {
+                put(try Data(contentsOf: local), at: path, device: device)
+            }
+        }
+
+        let checkout = try Checkout()
+        defer { checkout.remove() }
+        let bridge = TwoDeviceBridge(app: Self.app)
+        bridge.put(
+            try AnnotationSession.encoder.encode(AppBeacon(bundleID: Self.app, installFile: checkout.installFile)),
+            at: "\(DeviceMirror.remoteRoot)/app.json",
+            device: "fast"
+        )
+        try AgentPresenceFile.write(AgentPresence(agent: "T3 Code", mode: .push, via: "t3"), in: checkout.output)
+        let mirror = DeviceMirror(outputDirectory: checkout.output, cutoffID: "", bridge: bridge, projectBundleIDs: [Self.app])
+        let started = Date()
+        await mirror.tickLive()
+        // Wait briefly for the fast device's independent task — well before the 800ms slow device finishes.
+        for _ in 0..<25 {
+            if bridge.file("\(DeviceMirror.remoteRoot)/agent.json", device: "fast") != nil { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        #expect(bridge.file("\(DeviceMirror.remoteRoot)/agent.json", device: "fast") != nil)
+        #expect(elapsed < 0.6)
+        await mirror.stop()
+    }
 }
 
 @Suite struct BundleIDPatternTests {

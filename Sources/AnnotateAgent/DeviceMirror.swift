@@ -16,10 +16,14 @@ import Foundation
 public struct RemoteDevice: Sendable, Equatable {
     public var id: String
     public var name: String
+    /// False when CoreDevice reports an unavailable tunnel with no active transport (e.g. stale or
+    /// powered-off pairings), so discovery skips wasted per-app queries that would stall polling.
+    public var isReachable: Bool
 
-    public init(id: String, name: String) {
+    public init(id: String, name: String, isReachable: Bool = true) {
         self.id = id
         self.name = name
+        self.isReachable = isReachable
     }
 }
 
@@ -54,8 +58,11 @@ public actor DeviceMirror {
     public static let remoteRoot = "Documents/.annotate"
     /// Polling for an app that's open (its `app.json` changed recently).
     static let hotInterval: TimeInterval = 2
-    /// Polling for this project's own app while it's closed, so the first Send after launch is quick.
-    static let warmInterval: TimeInterval = 8
+    /// Polling for this project's own app while it's closed/relaunching, so the first Send and
+    /// presence sync after launch or crash recovery happen almost immediately.
+    static let warmInterval: TimeInterval = 3
+    /// Upper cap on exponential backoff when a warm/project app fails to list (e.g. sleeping device).
+    static let warmMaxBackoff: TimeInterval = 30
     /// Polling for any other development build, in case it carries AnnotateKit too.
     static let coldInterval: TimeInterval = 60
     /// A cold build whose listing keeps failing (no AnnotateKit, or it never sent) doubles its
@@ -67,10 +74,14 @@ public actor DeviceMirror {
     static let keptSessions = 30
     /// Re-list devices and their apps this often.
     static let discoveryInterval: TimeInterval = 20
-    /// An app whose `app.json` hasn't changed in this long counts as closed.
-    static let openWindow: TimeInterval = 4 * AgentPresenceFile.interval
-    /// Push presence to an open app this often, well inside `AgentPresenceFile.staleAfter`.
-    static let presenceInterval: TimeInterval = 5
+    /// An app whose `app.json` hasn't changed in this long counts as closed. Wide enough that a
+    /// slow multi-screen bundle upload over Wi-Fi never demotes an active device out of hot mode.
+    static let openWindow: TimeInterval = 30
+    /// Push presence to an open app this often — nearly 9x inside `AgentPresenceFile.staleAfter`.
+    static let presenceInterval: TimeInterval = 4
+    /// Gentle keepalive push to a recognised project app while closed, so `agent.json` is already
+    /// fresh on the device the instant the app launches or relaunches.
+    static let warmPresenceInterval: TimeInterval = 12
     /// Re-read an app's `app.json` this often: a reinstall from another checkout changes it.
     static let beaconRefresh: TimeInterval = 60
     /// Stop forwarding status for a session after this long (the app stops polling at the same age).
@@ -122,6 +133,10 @@ public actor DeviceMirror {
     /// Session ids already decided: mirrored, another checkout's, or unreadable.
     private var seen: Set<String> = []
     private var announcedTargets: Set<Target> = []
+    /// Per-device background work currently executing in live mode so a slow/sleeping phone never
+    /// delays the next 1s tick on an active phone.
+    private var inFlightDevices: [String: Task<Void, Never>] = [:]
+    private var discoveryTask: Task<Void, Never>?
 
     public init(
         outputDirectory: URL,
@@ -138,15 +153,76 @@ public actor DeviceMirror {
         self.log = log
     }
 
-    /// One pass; the hub calls it about once a second and each step keeps its own interval.
+    /// One synchronous pass; used by deterministic tests and one-shot callers.
     public func tick(now: Date = Date()) async {
+        let clock: @Sendable () -> Date = { now }
         if now.timeIntervalSince(lastDiscovery) >= Self.discoveryInterval {
-            await discover(now: now)
+            await discover(clock: clock)
         }
-        // Open, project and never-listed apps first (the first listing is how an app's beacon gets
-        // read), then at most one cold build per tick: listings are serial, so a batch of cold ones
-        // coming due together would hold up a Send from the open app.
-        let due = targets.keys.filter { isDue($0, now: now) }
+        var deviceIDs = Set(targets.keys.map(\.device))
+        deviceIDs.formUnion(mirrored.values.map(\.target.device))
+        await withTaskGroup(of: Void.self) { group in
+            for deviceID in deviceIDs {
+                group.addTask {
+                    await self.processDevice(deviceID, clock: clock)
+                }
+            }
+        }
+    }
+
+    /// Non-blocking live pass called by `AgentRuntime.mirrorLoop()` once a second.
+    /// Each physical device runs in its own independent task with live wall-clock timestamps so a
+    /// sleeping or slow Wi-Fi phone can never delay polling, mirroring, or presence pushes on an
+    /// active phone.
+    public func tickLive() async {
+        let clock: @Sendable () -> Date = Date.init
+        let start = clock()
+        if start.timeIntervalSince(lastDiscovery) >= Self.discoveryInterval {
+            if targets.isEmpty {
+                await discover(clock: clock)
+            } else if discoveryTask == nil {
+                lastDiscovery = start
+                discoveryTask = Task { [weak self] in
+                    await self?.discover(clock: clock)
+                    await self?.clearDiscoveryTask()
+                }
+            }
+        }
+        var deviceIDs = Set(targets.keys.map(\.device))
+        deviceIDs.formUnion(mirrored.values.map(\.target.device))
+        for deviceID in deviceIDs where inFlightDevices[deviceID] == nil {
+            inFlightDevices[deviceID] = Task { [weak self] in
+                await self?.processDevice(deviceID, clock: clock)
+                await self?.clearDeviceTask(deviceID)
+            }
+        }
+    }
+
+    /// Cancels any live background device tasks when the hub stops.
+    public func stop() {
+        discoveryTask?.cancel()
+        discoveryTask = nil
+        for task in inFlightDevices.values {
+            task.cancel()
+        }
+        inFlightDevices.removeAll()
+    }
+
+    private func clearDiscoveryTask() {
+        discoveryTask = nil
+    }
+
+    private func clearDeviceTask(_ deviceID: String) {
+        inFlightDevices[deviceID] = nil
+    }
+
+    private func processDevice(_ deviceID: String, clock: @Sendable () -> Date) async {
+        // Push overdue presence FIRST for already-open apps so a subsequent large session copy
+        // starts with a fresh heartbeat already on the device.
+        await pushPresence(forDevice: deviceID, openOnly: true, clock: clock)
+
+        let now = clock()
+        let due = targets.keys.filter { $0.device == deviceID && isDue($0, now: now) }
         let (cold, warm) = due.reduce(into: ([Target](), [Target]())) { split, target in
             if let state = targets[target], state.lastPolled != .distantPast, isCold(state, now: now) {
                 split.0.append(target)
@@ -155,35 +231,59 @@ public actor DeviceMirror {
             }
         }
         for target in warm {
-            await poll(target, now: now)
+            await poll(target, clock: clock)
         }
         if let target = cold.min(by: { (targets[$0]?.lastPolled ?? .distantPast) < (targets[$1]?.lastPolled ?? .distantPast) }) {
-            await poll(target, now: now)
+            await poll(target, clock: clock)
         }
-        await forwardStatuses(now: now)
-        await pushPresence(now: now)
+        await forwardStatuses(forDevice: deviceID, clock: clock)
+        await pushPresence(forDevice: deviceID, openOnly: false, clock: clock)
     }
 
     // MARK: Discovery
 
-    private func discover(now: Date) async {
-        lastDiscovery = now
+    private func discover(clock: @Sendable () -> Date) async {
+        lastDiscovery = clock()
         guard let devices = try? await bridge.devices() else { return }
+        let now = clock()
         var live: Set<Target> = []
+        var queryable: [RemoteDevice] = []
         for device in devices {
             deviceNames[device.id] = device.name
+            guard device.isReachable else { continue }
             if let until = backoffUntil[device.id], until > now {
                 live.formUnion(targets.keys.filter { $0.device == device.id })
                 continue
             }
-            guard let apps = try? await bridge.developerApps(on: device.id) else {
+            queryable.append(device)
+        }
+
+        let bridge = self.bridge
+        let results: [(String, [String]?)] = await withTaskGroup(of: (String, [String]?).self) { group in
+            for device in queryable {
+                group.addTask {
+                    let apps = try? await bridge.developerApps(on: device.id)
+                    return (device.id, apps)
+                }
+            }
+            var collected: [(String, [String]?)] = []
+            for await item in group {
+                collected.append(item)
+            }
+            return collected
+        }
+
+        let finished = clock()
+        for (deviceID, apps) in results {
+            guard let apps else {
                 // Paired but out of reach (asleep, off the network): keep what we knew, try later
-                backoffUntil[device.id] = now.addingTimeInterval(Self.backoff)
-                live.formUnion(targets.keys.filter { $0.device == device.id })
+                backoffUntil[deviceID] = finished.addingTimeInterval(Self.backoff)
+                live.formUnion(targets.keys.filter { $0.device == deviceID })
                 continue
             }
+            backoffUntil[deviceID] = nil
             for app in apps {
-                let target = Target(device: device.id, app: app)
+                let target = Target(device: deviceID, app: app)
                 live.insert(target)
                 if targets[target] == nil {
                     targets[target] = TargetState(isProjectApp: BundleIDPattern.matches(app, anyOf: projectBundleIDs))
@@ -201,9 +301,16 @@ public actor DeviceMirror {
 
     private func interval(for state: TargetState, now: Date) -> TimeInterval {
         if state.belongsHere == false { return Self.coldInterval }
+        let isWarmTarget = state.isProjectApp || state.belongsHere == true || isOpen(state, now: now)
+        if state.misses > 0 {
+            if isWarmTarget {
+                return min(Self.warmMaxBackoff, Self.warmInterval * Double(1 << min(state.misses, 3)))
+            }
+            return Self.coldInterval * Double(1 << min(state.misses, Self.coldBackoffSteps))
+        }
         if isOpen(state, now: now) { return Self.hotInterval }
         if state.isProjectApp || state.belongsHere == true { return Self.warmInterval }
-        return Self.coldInterval * Double(1 << min(state.misses, Self.coldBackoffSteps))
+        return Self.coldInterval
     }
 
     private func isCold(_ state: TargetState, now: Date) -> Bool {
@@ -216,33 +323,49 @@ public actor DeviceMirror {
 
     // MARK: Polling
 
-    private func poll(_ target: Target, now: Date) async {
-        targets[target]?.lastPolled = now
-        // Fails while the app has never sent (no .annotate folder yet); a cold one backs off
+    private func poll(_ target: Target, clock: @Sendable () -> Date) async {
+        targets[target]?.lastPolled = clock()
+        // Fails while the app has never sent (no .annotate folder yet) or the device is asleep
         guard let files = try? await bridge.files(on: target.device, app: target.app, path: Self.remoteRoot) else {
             targets[target]?.misses += 1
             return
         }
+        let now = clock()
+        targets[target]?.lastPolled = now
         targets[target]?.misses = 0
 
-        if let stamp = files.first(where: { $0.path == AgentPresenceFile.appFile })?.modified,
-           targets[target]?.beaconStamp != stamp {
-            targets[target]?.beaconStamp = stamp
-            targets[target]?.lastBeaconChange = now
+        if let stamp = files.first(where: { $0.path == AgentPresenceFile.appFile })?.modified {
+            if targets[target]?.beaconStamp != stamp {
+                targets[target]?.beaconStamp = stamp
+                targets[target]?.lastBeaconChange = now
+            }
         }
-        if let state = targets[target], isOpen(state, now: now), now.timeIntervalSince(state.beaconCheckedAt) >= Self.beaconRefresh {
-            await readBeacon(target, now: now)
+        let hasBeaconFile = files.contains { $0.path == AgentPresenceFile.appFile }
+        if let state = targets[target],
+           hasBeaconFile,
+           (state.belongsHere == nil || isOpen(state, now: now)),
+           now.timeIntervalSince(state.beaconCheckedAt) >= Self.beaconRefresh {
+            await readBeacon(target, clock: clock)
         }
         if targets[target]?.belongsHere == false { return }
 
+        var mirroredAny = false
         for id in Self.completeSessionIDs(in: files) where id >= cutoffID && !seen.contains(id) {
             seen.insert(id)
-            await mirror(id, from: target, now: now)
+            if await mirror(id, from: target, clock: clock) {
+                mirroredAny = true
+            }
+        }
+        if mirroredAny {
+            // Mirroring proves the app is active right now — refresh presence immediately.
+            let doneAt = clock()
+            targets[target]?.lastBeaconChange = doneAt
+            targets[target]?.lastPresencePush = .distantPast
         }
     }
 
-    private func readBeacon(_ target: Target, now: Date) async {
-        targets[target]?.beaconCheckedAt = now
+    private func readBeacon(_ target: Target, clock: @Sendable () -> Date) async {
+        targets[target]?.beaconCheckedAt = clock()
         let local = stagingDirectory().appendingPathComponent("\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: local) }
         guard (try? await bridge.copy(from: "\(Self.remoteRoot)/\(AgentPresenceFile.appFile)", on: target.device, app: target.app, to: local)) != nil,
@@ -257,10 +380,11 @@ public actor DeviceMirror {
         }
     }
 
-    private func mirror(_ id: String, from target: Target, now: Date) async {
+    @discardableResult
+    private func mirror(_ id: String, from target: Target, clock: @Sendable () -> Date) async -> Bool {
         let fileManager = FileManager.default
         let destination = SessionInbox.sessionDirectory(id, in: outputDirectory)
-        guard !fileManager.fileExists(atPath: destination.path) else { return }
+        guard !fileManager.fileExists(atPath: destination.path) else { return false }
         let staging = stagingDirectory().appendingPathComponent("\(id)-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? fileManager.removeItem(at: staging) }
         let remote = "\(Self.remoteRoot)/\(SessionWriter.sessionsFolder)/\(id)"
@@ -272,11 +396,11 @@ public actor DeviceMirror {
             let session = try AnnotationSession.decoder.decode(AnnotationSession.self, from: Data(contentsOf: probe))
             guard session.id == id,
                   Self.belongs(installFile: session.app.installFile, bundleID: session.app.bundleID, to: projectRoot, projectBundleIDs: projectBundleIDs) else {
-                return
+                return false
             }
             let bundle = staging.appendingPathComponent("bundle", isDirectory: true)
             try await bridge.copy(from: remote, on: target.device, app: target.app, to: bundle)
-            guard fileManager.fileExists(atPath: bundle.appendingPathComponent(SessionInbox.sessionFile).path) else { return }
+            guard fileManager.fileExists(atPath: bundle.appendingPathComponent(SessionInbox.sessionFile).path) else { return false }
             // The app may have marked it already (an old claim); status is the Mac side's to write
             try? fileManager.removeItem(at: bundle.appendingPathComponent(SessionInbox.statusFile))
             let promptURL = bundle.appendingPathComponent(SessionInbox.promptFile)
@@ -288,13 +412,16 @@ public actor DeviceMirror {
             try fileManager.moveItem(at: bundle, to: destination)
             try? Data("\(SessionWriter.sessionsFolder)/\(id)\n".utf8)
                 .write(to: outputDirectory.appendingPathComponent("latest"), options: .atomic)
-            mirrored[id] = Mirrored(target: target, since: now)
+            let landedAt = clock()
+            mirrored[id] = Mirrored(target: target, since: landedAt)
             // Consumers scan every session folder twice a second, so the Mac copy can't grow forever
-            SessionInbox.prune(keeping: Self.keptSessions, in: outputDirectory, now: now)
+            SessionInbox.prune(keeping: Self.keptSessions, in: outputDirectory, now: landedAt)
             if targets[target]?.belongsHere == nil { targets[target]?.belongsHere = true }
             log("annotate: session \(id) arrived from \(deviceNames[target.device] ?? target.device)")
+            return true
         } catch {
             log("annotate: couldn't copy session \(id) from \(deviceNames[target.device] ?? target.device): \(error)")
+            return false
         }
     }
 
@@ -302,8 +429,10 @@ public actor DeviceMirror {
 
     /// Sends each mirrored session's status to the device and, while the agent has a question open,
     /// brings the user's replies back.
-    private func forwardStatuses(now: Date) async {
-        for (id, entry) in mirrored {
+    private func forwardStatuses(forDevice deviceID: String, clock: @Sendable () -> Date) async {
+        let deviceEntries = mirrored.filter { $0.value.target.device == deviceID }
+        for (id, entry) in deviceEntries {
+            let now = clock()
             if now.timeIntervalSince(entry.since) > Self.trackingLimit {
                 mirrored[id] = nil
                 continue
@@ -315,12 +444,17 @@ public actor DeviceMirror {
                 // On failure the next tick retries: `forwarded` still holds the old contents
                 if (try? await bridge.copy(status, to: remote, on: entry.target.device, app: entry.target.app)) != nil {
                     mirrored[id]?.forwarded = data
+                    // Keep presence fresh alongside live delivery updates.
+                    if let targetState = targets[entry.target],
+                       clock().timeIntervalSince(targetState.lastPresencePush) >= Self.presenceInterval / 2 {
+                        targets[entry.target]?.lastPresencePush = .distantPast
+                    }
                 }
             }
             let decoded = try? AnnotationSession.decoder.decode(SessionStatus.self, from: data)
             let hasQuestion = decoded?.pins?.contains { $0.state == .question } ?? false
-            if hasQuestion, now.timeIntervalSince(entry.repliesPulledAt) >= Self.hotInterval {
-                mirrored[id]?.repliesPulledAt = now
+            if hasQuestion, clock().timeIntervalSince(entry.repliesPulledAt) >= Self.hotInterval {
+                mirrored[id]?.repliesPulledAt = clock()
                 await pullReplies(id, from: entry.target)
             }
             // An agent may ask after reporting done, so a final session stays tracked until its
@@ -352,15 +486,30 @@ public actor DeviceMirror {
         }
     }
 
-    private func pushPresence(now: Date) async {
+    private func pushPresence(forDevice deviceID: String, openOnly: Bool, clock: @Sendable () -> Date) async {
+        let now = clock()
         let local = outputDirectory.appendingPathComponent(AgentPresenceFile.fileName)
         guard AgentPresenceFile.read(in: outputDirectory, now: now) != nil else { return }
         let t3Local = T3Context.fileURL(in: outputDirectory)
         let t3Data = try? Data(contentsOf: t3Local)
-        for (target, state) in targets
-        where state.belongsHere == true && isOpen(state, now: now) && now.timeIntervalSince(state.lastPresencePush) >= Self.presenceInterval {
-            targets[target]?.lastPresencePush = now
-            _ = try? await bridge.copy(local, to: "\(Self.remoteRoot)/\(AgentPresenceFile.fileName)", on: target.device, app: target.app)
+        let candidates = targets.filter { $0.key.device == deviceID && $0.value.belongsHere == true }
+        for (target, state) in candidates {
+            let currentNow = clock()
+            let open = isOpen(state, now: currentNow)
+            if openOnly && !open { continue }
+            // While closed, only push warm keepalives when the device is reachable (no listing misses).
+            if !open && state.misses > 0 { continue }
+            let pushCadence = open ? Self.presenceInterval : Self.warmPresenceInterval
+            let needsPresence = currentNow.timeIntervalSince(state.lastPresencePush) >= pushCadence
+            let needsT3 = t3Data != nil && state.lastT3ContextData != t3Data
+            guard needsPresence || needsT3 else { continue }
+            if needsPresence {
+                // Only advance `lastPresencePush` when the copy succeeds, so transient Wi-Fi blips
+                // retry on the very next 1s tick instead of waiting a full interval.
+                if (try? await bridge.copy(local, to: "\(Self.remoteRoot)/\(AgentPresenceFile.fileName)", on: target.device, app: target.app)) != nil {
+                    targets[target]?.lastPresencePush = clock()
+                }
+            }
             if let t3Data, state.lastT3ContextData != t3Data {
                 if (try? await bridge.copy(t3Local, to: "\(Self.remoteRoot)/\(T3Context.fileName)", on: target.device, app: target.app)) != nil {
                     targets[target]?.lastT3ContextData = t3Data

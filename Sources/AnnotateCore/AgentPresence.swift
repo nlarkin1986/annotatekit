@@ -53,9 +53,10 @@ public enum AgentLink: Equatable, Sendable {
     /// No live heartbeat: nothing listens, and a Send is saved for later.
     case offline
 
-    /// Seconds after which a heartbeat counts as late: two missed `AgentPresenceFile.interval`s plus
-    /// a second of slack. From here to `AgentPresenceFile.staleAfter` the dot reads resyncing.
-    public static let lateAfter: TimeInterval = AgentPresenceFile.interval * 2 + 1
+    /// Seconds after which a heartbeat counts as late: four `AgentPresenceFile.interval`s.
+    /// From here to `AgentPresenceFile.staleAfter` the dot reads resyncing so transient Wi-Fi
+    /// jitter or a large bundle transfer never triggers a false offline banner.
+    public static let lateAfter: TimeInterval = AgentPresenceFile.interval * 4
 
     /// - Parameters:
     ///   - hasRead: a presence read has landed since the app opened.
@@ -91,9 +92,10 @@ public enum AgentPresenceFile {
     public static let appFile = "app.json"
     /// Seconds between heartbeats.
     public static let interval: TimeInterval = 3
-    /// A heartbeat (or the merged file) older than this belongs to a process that's gone. Several
-    /// intervals, so one slow device copy doesn't make the dot flicker.
-    public static let staleAfter: TimeInterval = 15
+    /// A heartbeat (or the merged file) older than this belongs to a process that's gone. Sized to
+    /// absorb multiple Wi-Fi `devicectl` retries and multi-screen bundle uploads without false
+    /// disconnects, while still clearing promptly if the bridge process dies unexpectedly.
+    public static let staleAfter: TimeInterval = 35
 
     public static func heartbeatURL(pid: Int32, in outputDirectory: URL) -> URL {
         outputDirectory
@@ -146,6 +148,14 @@ public enum AgentPresenceFile {
         let url = outputDirectory.appendingPathComponent(fileName)
         guard isFresh(url, now: now, fileManager: fileManager),
               let data = try? Data(contentsOf: url) else { return nil }
+        return try? AnnotationSession.decoder.decode(AgentPresence.self, from: data)
+    }
+
+    /// Reads the last written `agent.json` regardless of staleness, so the UI can still name the
+    /// agent while resyncing or when live `status.json` updates arrive ahead of a heartbeat copy.
+    public static func readLastKnown(in outputDirectory: URL, fileManager: FileManager = .default) -> AgentPresence? {
+        let url = outputDirectory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: url) else { return nil }
         return try? AnnotationSession.decoder.decode(AgentPresence.self, from: data)
     }
 

@@ -19,8 +19,10 @@ public struct DeviceCtlBridge: DeviceBridge {
         }
     }
 
-    /// Per-call limit; devicectl connects on demand, which can take a few seconds over Wi-Fi.
-    let timeout: Int
+    /// Tight timeout for quick metadata/small-file calls so a sleeping Wi-Fi device never stalls polling.
+    let metadataTimeout: Int
+    /// Larger timeout for copying full session bundles (screenshots + crops) off a device over Wi-Fi.
+    let transferTimeout: Int
 
     /// Nil when Xcode's devicectl isn't installed (no Xcode, or Xcode older than 15).
     public static func makeIfAvailable(timeout: Int = 20) -> DeviceCtlBridge? {
@@ -31,11 +33,13 @@ public struct DeviceCtlBridge: DeviceBridge {
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
         process.waitUntilExit()
-        return process.terminationStatus == 0 ? DeviceCtlBridge(timeout: timeout) : nil
+        return process.terminationStatus == 0
+            ? DeviceCtlBridge(metadataTimeout: min(timeout, 8), transferTimeout: max(timeout, 25))
+            : nil
     }
 
     public func devices() async throws -> [RemoteDevice] {
-        let result = try await run(["list", "devices"])
+        let result = try await run(["list", "devices"], timeout: metadataTimeout)
         let devices = result["devices"] as? [[String: Any]] ?? []
         return devices.compactMap { device in
             let hardware = device["hardwareProperties"] as? [String: Any] ?? [:]
@@ -45,13 +49,16 @@ public struct DeviceCtlBridge: DeviceBridge {
                   hardware["platform"] as? String == "iOS",
                   connection["pairingState"] as? String == "paired",
                   let id = device["identifier"] as? String else { return nil }
+            let tunnelState = connection["tunnelState"] as? String
+            let transport = connection["transportType"] as? String
+            let isReachable = tunnelState != "unavailable" || transport != nil
             let name = (device["deviceProperties"] as? [String: Any])?["name"] as? String
-            return RemoteDevice(id: id, name: name ?? id)
+            return RemoteDevice(id: id, name: name ?? id, isReachable: isReachable)
         }
     }
 
     public func developerApps(on device: String) async throws -> [String] {
-        let result = try await run(["device", "info", "apps", "--device", device])
+        let result = try await run(["device", "info", "apps", "--device", device], timeout: metadataTimeout)
         let apps = result["apps"] as? [[String: Any]] ?? []
         return apps.compactMap { app in
             guard app["builtByDeveloper"] as? Bool == true else { return nil }
@@ -60,7 +67,10 @@ public struct DeviceCtlBridge: DeviceBridge {
     }
 
     public func files(on device: String, app: String, path: String) async throws -> [RemoteFile] {
-        let result = try await run(["device", "info", "files", "--device", device] + container(app) + ["--subdirectory", path])
+        let result = try await run(
+            ["device", "info", "files", "--device", device] + container(app) + ["--subdirectory", path],
+            timeout: metadataTimeout
+        )
         let files = result["files"] as? [[String: Any]] ?? []
         return files.compactMap { file in
             guard let path = file["relativePath"] as? String else { return nil }
@@ -75,11 +85,20 @@ public struct DeviceCtlBridge: DeviceBridge {
     }
 
     public func copy(from path: String, on device: String, app: String, to local: URL) async throws {
-        _ = try await run(["device", "copy", "from", "--device", device] + container(app) + ["--source", path, "--destination", local.path])
+        // Copying a single JSON file uses the fast metadata timeout; copying a whole session directory
+        // (with full-res PNGs) gets the longer transfer timeout.
+        let isSmallFile = path.hasSuffix(".json")
+        _ = try await run(
+            ["device", "copy", "from", "--device", device] + container(app) + ["--source", path, "--destination", local.path],
+            timeout: isSmallFile ? metadataTimeout : transferTimeout
+        )
     }
 
     public func copy(_ local: URL, to path: String, on device: String, app: String) async throws {
-        _ = try await run(["device", "copy", "to", "--device", device] + container(app) + ["--source", local.path, "--destination", path])
+        _ = try await run(
+            ["device", "copy", "to", "--device", device] + container(app) + ["--source", local.path, "--destination", path],
+            timeout: metadataTimeout
+        )
     }
 
     private func container(_ app: String) -> [String] {
@@ -87,8 +106,7 @@ public struct DeviceCtlBridge: DeviceBridge {
     }
 
     /// Runs one devicectl command off the caller's thread and returns its JSON `result`.
-    private func run(_ arguments: [String]) async throws -> [String: Any] {
-        let timeout = timeout
+    private func run(_ arguments: [String], timeout: Int) async throws -> [String: Any] {
         let data = try await Task.detached(priority: .utility) {
             try Self.runSync(arguments, timeout: timeout)
         }.value
