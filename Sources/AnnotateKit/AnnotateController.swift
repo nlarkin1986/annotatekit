@@ -554,7 +554,7 @@ final class AnnotateController {
 
     /// Starts or stops live voice-to-text dictation into the currently open comment draft.
     func toggleVoiceForDraft() {
-        if voice.isListening {
+        if voice.isActive {
             stopVoice()
         } else {
             startVoiceForDraft()
@@ -587,10 +587,14 @@ final class AnnotateController {
 
     /// Starts or stops live voice-to-text dictation into the active agent-question reply card.
     func toggleVoiceForReply() {
-        if voice.isListening {
+        if voice.isActive {
             stopVoice()
             return
         }
+        startVoiceForReply()
+    }
+
+    func startVoiceForReply() {
         guard let reply = replyDraft else { return }
         stopVoice()
         window?.endEditing(true)

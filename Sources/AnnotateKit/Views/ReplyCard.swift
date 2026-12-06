@@ -169,7 +169,7 @@ struct ReplyCard: View {
                 voice: controller.voice,
                 onStart: {
                     isFocused = false
-                    controller.toggleVoiceForReply()
+                    controller.startVoiceForReply()
                 },
                 onStop: { controller.stopVoice() }
             )

@@ -342,11 +342,11 @@ struct VoiceMicButton: View {
                     guard !isHolding else { return }
                     isHolding = true
                     startedByHold = false
-                    if !voice.isListening {
+                    if !voice.isActive {
                         holdStartTask?.cancel()
                         holdStartTask = Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(260))
-                            guard !Task.isCancelled, isHolding, !voice.isListening else { return }
+                            guard !Task.isCancelled, isHolding, !voice.isActive else { return }
                             startedByHold = true
                             onStart()
                         }
@@ -358,7 +358,7 @@ struct VoiceMicButton: View {
                     let wasStartedByHold = startedByHold
                     isHolding = false
                     startedByHold = false
-                    if wasStartedByHold || voice.isListening {
+                    if wasStartedByHold || voice.isActive {
                         onStop()
                     } else {
                         onStart()

@@ -142,7 +142,7 @@ struct ComposerCard: View {
         private var opensWithoutKeyboard: Bool {
             (draft.isNew && draft.annotation.kind == .sketch)
                 || controller.autoVoiceEnabled
-                || controller.voice.isListening
+                || controller.voice.isActive
         }
 
     /// The pin's intent; drafts from before intents existed have none, which means Fix.
