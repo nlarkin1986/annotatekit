@@ -41,8 +41,19 @@ struct ComposerCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let summary = controller.draftTargetSummary {
+                targetHeader(summary)
+            }
+
             if quote != nil || !draft.images.isEmpty {
                 attachmentStrip
+            }
+
+            if controller.voice.isListening {
+                LiveVoiceBanner(voice: controller.voice) {
+                    controller.stopVoice()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             // 9272:16855 / 9272:17029 — px 20, py 16, Loose Leading/Body/Regular (17/24)
@@ -126,11 +137,13 @@ struct ComposerCard: View {
 
     // MARK: - Text
 
-    /// A drawing in progress: more strokes usually follow, and the keyboard would cover the lower
-    /// half of the screen. A tap on the card brings it up.
-    private var opensWithoutKeyboard: Bool {
-        draft.isNew && draft.annotation.kind == .sketch
-    }
+        // A drawing in progress or active/auto voice dictation keeps the keyboard down so the full
+        // frozen screen stays visible while drawing and speaking. Tapping the field brings it up.
+        private var opensWithoutKeyboard: Bool {
+            (draft.isNew && draft.annotation.kind == .sketch)
+                || controller.autoVoiceEnabled
+                || controller.voice.isListening
+        }
 
     /// The pin's intent; drafts from before intents existed have none, which means Fix.
     private var intent: AnnotationIntent {
@@ -162,6 +175,88 @@ struct ComposerCard: View {
         )
     }
 
+    // MARK: - Target Inspector Header
+
+    /// Shows what element, spot, or drawing is selected, plus touch-friendly Parent (↑) / Child (↓)
+    /// hierarchy buttons so mobile users can pick the exact container or inner view without arrow keys.
+    private func targetHeader(_ summary: AnnotateController.TargetSummary) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: summary.icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(AnnotateStyle.action)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(summary.title)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if let subtitle = summary.subtitle {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if controller.canExpandSelection || controller.canNarrowSelection {
+                HStack(spacing: 4) {
+                    if let step = controller.selectionStepText {
+                        Text(step)
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.trailing, 2)
+                    }
+                    Button {
+                        controller.adjustSelection(expand: false)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .opacity(controller.canNarrowSelection ? 1 : 0.3)
+                            .frame(width: 28, height: 28)
+                            .background(Circle().fill(Color.primary.opacity(CircleIcon.fillOpacity)))
+                    }
+                    .buttonStyle(ChromeButtonStyle())
+                    .disabled(!controller.canNarrowSelection)
+                    .accessibilityLabel("Select inner element")
+
+                    Button {
+                        controller.adjustSelection(expand: true)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .opacity(controller.canExpandSelection ? 1 : 0.3)
+                            .frame(width: 28, height: 28)
+                            .background(Circle().fill(Color.primary.opacity(CircleIcon.fillOpacity)))
+                    }
+                    .buttonStyle(ChromeButtonStyle())
+                    .disabled(!controller.canExpandSelection)
+                    .accessibilityLabel("Select parent container")
+                }
+            }
+
+            if controller.isKeyboardUp {
+                Button {
+                    isFocused = false
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(Color.primary.opacity(CircleIcon.fillOpacity)))
+                }
+                .buttonStyle(ChromeButtonStyle())
+                .accessibilityLabel("Hide keyboard")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+    }
+
     // MARK: - Buttons
 
     private var remaining: Int {
@@ -169,11 +264,11 @@ struct ComposerCard: View {
     }
 
     /// 9257:13393 — items-end, justify-between, pb 8, px 8; right group gap 6 (9257:13396).
-    /// No Figma: the left group (paperclip + intent chip) reuses the right group's 6pt gap.
     private var buttonRow: some View {
         // PhotosPicker's label closure is Sendable: read main-actor state before it
         let remaining = remaining
         let paperclipStyle: CircleIcon.Style = remaining == 0 ? .dimmed : .plain
+        let showsRedo = draft.history.canRedo || draft.history.canUndo
         return HStack(alignment: .bottom, spacing: 0) {
             HStack(spacing: Self.rowGroupSpacing) {
                 // 9257:13394/13395
@@ -186,6 +281,15 @@ struct ComposerCard: View {
                 .accessibilityLabel("Attach image")
 
                 intentChip
+
+                VoiceMicButton(
+                    voice: controller.voice,
+                    onStart: {
+                        isFocused = false
+                        controller.startVoiceForDraft()
+                    },
+                    onStop: { controller.stopVoice() }
+                )
             }
 
             Spacer(minLength: 0)
@@ -194,11 +298,13 @@ struct ComposerCard: View {
                 // No Figma: undo / redo sit where Figma's × was (9257:13397/13398, design choice), and
                 // undo turns back into that × once there's nothing left to undo
                 undoOrDiscardButton
-                CircleIconButton(
-                    systemName: "arrow.uturn.forward",
-                    style: draft.history.canRedo ? .plain : .dimmed
-                ) { controller.redo() }
-                .disabled(!draft.history.canRedo)
+                if showsRedo {
+                    CircleIconButton(
+                        systemName: "arrow.uturn.forward",
+                        style: draft.history.canRedo ? .plain : .dimmed
+                    ) { controller.redo() }
+                    .disabled(!draft.history.canRedo)
+                }
                 submitButton
             }
         }

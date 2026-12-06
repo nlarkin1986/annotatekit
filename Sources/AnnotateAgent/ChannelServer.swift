@@ -218,7 +218,7 @@ public actor ChannelServer {
         guard AgentIdentity.isClaudeCode(client: clientName), !channelSilent else { return false }
         if channelConfirmed { return true }
         let others = AgentPresenceFile.liveHeartbeats(in: feed.outputDirectory, now: now)
-        return !others.contains { $0.via == "watch" || $0.via == "run" }
+        return !others.contains { $0.via == "watch" || $0.via == "run" || $0.via == "t3" }
     }
 
     private func releaseUnanswered(now: Date) {

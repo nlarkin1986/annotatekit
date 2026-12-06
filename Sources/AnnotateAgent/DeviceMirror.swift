@@ -93,6 +93,8 @@ public actor DeviceMirror {
         /// From `app.json`: nil until read, false when the build is from another checkout.
         var belongsHere: Bool?
         var lastPresencePush: Date = .distantPast
+        /// Last `.annotate/t3.json` bytes pushed to this device so we only copy when threads change.
+        var lastT3ContextData: Data?
         /// Failed listings in a row; backs off cold polling.
         var misses = 0
     }
@@ -353,10 +355,17 @@ public actor DeviceMirror {
     private func pushPresence(now: Date) async {
         let local = outputDirectory.appendingPathComponent(AgentPresenceFile.fileName)
         guard AgentPresenceFile.read(in: outputDirectory, now: now) != nil else { return }
+        let t3Local = T3Context.fileURL(in: outputDirectory)
+        let t3Data = try? Data(contentsOf: t3Local)
         for (target, state) in targets
         where state.belongsHere == true && isOpen(state, now: now) && now.timeIntervalSince(state.lastPresencePush) >= Self.presenceInterval {
             targets[target]?.lastPresencePush = now
             _ = try? await bridge.copy(local, to: "\(Self.remoteRoot)/\(AgentPresenceFile.fileName)", on: target.device, app: target.app)
+            if let t3Data, state.lastT3ContextData != t3Data {
+                if (try? await bridge.copy(t3Local, to: "\(Self.remoteRoot)/\(T3Context.fileName)", on: target.device, app: target.app)) != nil {
+                    targets[target]?.lastT3ContextData = t3Data
+                }
+            }
         }
     }
 

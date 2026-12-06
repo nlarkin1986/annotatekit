@@ -427,6 +427,11 @@ struct ReviewBar: View {
             // A chevron, not ×, because leaving annotate mode keeps the notes (9276:27551)
             BarIconButton(systemName: "chevron.left", label: "Back") { controller.stop() }
 
+            // One-tap quick voice feedback note without having to select an element first
+            BarIconButton(systemName: "mic.fill", label: "Quick voice note") {
+                controller.startQuickVoiceNote()
+            }
+
             // 9276:27556 — SF Pro Medium 17 / 22, centered in a capsule that takes the rest of the row
             Button {
                 controller.openNotes()
@@ -706,7 +711,7 @@ struct LauncherButton: View {
                     .opacity(indicatorOpacity)
                     .transition(indicatorEntrance)
             }
-            Text(status.title)
+            Text(status.title(agent: agent?.agent))
                 .font(.system(size: Self.titleSize, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -730,7 +735,7 @@ struct LauncherButton: View {
             // Tap only (owner request): the pill can't be dragged; avoidance places it
             .onTapGesture { controller.start() }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(status.title)
+            .accessibilityLabel(status.title(agent: agent?.agent))
             .accessibilityValue(ConnectionDot.accessibilityValue(link: link, agent: agent))
             .accessibilityAddTraits(.isButton)
             .accessibilityHint("Annotate the screen")

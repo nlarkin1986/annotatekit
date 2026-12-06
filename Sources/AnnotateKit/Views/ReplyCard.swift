@@ -42,6 +42,13 @@ struct ReplyCard: View {
                 .padding(.horizontal, 20)
                 .padding(.top, earlierLines.isEmpty ? 6 : 10)
 
+            if controller.voice.isListening {
+                LiveVoiceBanner(voice: controller.voice) {
+                    controller.stopVoice()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
             TextField("", text: replyBinding, axis: .vertical)
                 .font(.body.leading(.loose))
                 .foregroundStyle(.primary)
@@ -155,9 +162,18 @@ struct ReplyCard: View {
         return false
     }
 
-    /// As ComposerCard's row: pb 8, px 8, right group gap 6. No paperclip: a reply is text only.
+    /// As ComposerCard's row: pb 8, px 8, right group gap 6, with voice dictation on the left.
     private var buttonRow: some View {
         HStack(alignment: .bottom, spacing: 0) {
+            VoiceMicButton(
+                voice: controller.voice,
+                onStart: {
+                    isFocused = false
+                    controller.toggleVoiceForReply()
+                },
+                onStop: { controller.stopVoice() }
+            )
+
             Spacer(minLength: 0)
 
             HStack(spacing: 6) {

@@ -185,7 +185,13 @@ final class OverlayHostingController: UIHostingController<OverlayRoot> {
             UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(escape)),
             UIKeyCommand(input: "z", modifierFlags: .command, action: #selector(undo)),
             UIKeyCommand(input: "z", modifierFlags: [.command, .shift], action: #selector(redo)),
-            UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(send))
+            UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(send)),
+            UIKeyCommand(input: "1", modifierFlags: .command, action: #selector(selectPen)),
+            UIKeyCommand(input: "2", modifierFlags: .command, action: #selector(selectArrow)),
+            UIKeyCommand(input: "3", modifierFlags: .command, action: #selector(selectBox)),
+            UIKeyCommand(input: "4", modifierFlags: .command, action: #selector(selectCircle)),
+            UIKeyCommand(input: "e", modifierFlags: .command, action: #selector(toggleOutlines)),
+            UIKeyCommand(input: "d", modifierFlags: .command, action: #selector(toggleVoice))
         ]
         // Arrow keys and ⌘Z would otherwise go to a focused text field first
         commands.forEach { $0.wantsPriorityOverSystemBehavior = true }
@@ -198,6 +204,20 @@ final class OverlayHostingController: UIHostingController<OverlayRoot> {
     @objc private func undo() { controller.undo() }
     @objc private func redo() { controller.redo() }
     @objc private func send() { controller.send(keepAnnotating: true) }
+    @objc private func selectPen() { controller.setTool(.pen) }
+    @objc private func selectArrow() { controller.setTool(.arrow) }
+    @objc private func selectBox() { controller.setTool(.rectangle) }
+    @objc private func selectCircle() { controller.setTool(.ellipse) }
+    @objc private func toggleOutlines() { controller.toggleElementOutlines() }
+    @objc private func toggleVoice() {
+        if controller.replyDraft != nil {
+            controller.toggleVoiceForReply()
+        } else if controller.draft != nil {
+            controller.toggleVoiceForDraft()
+        } else {
+            controller.startQuickVoiceNote()
+        }
+    }
 
     // MARK: Status bar — defer to the app so the overlay window doesn't restyle it
 

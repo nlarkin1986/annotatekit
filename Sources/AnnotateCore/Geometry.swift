@@ -90,12 +90,27 @@ public enum OverlayPlacement {
     /// 2026-11-01; Figma 9378:5659).
     public static let sketchPinFraction: Double = 0.85
 
-    /// Where a sketch's pin sits: on its first stroke, `sketchPinFraction` along it. Only the first
-    /// stroke counts, so drawing more shapes into the same pin never moves it (owner request
-    /// 2026-11-01). Nil with no points.
+    /// How far along an arrow its pin sits: 15% from the tail so the arrowhead stays unobstructed.
+    public static let arrowPinFraction: Double = 0.15
+
+    /// Where a sketch's pin sits. Only the first stroke counts, so drawing more shapes into the same
+    /// pin never moves it (owner request 2026-11-01):
+    /// - `.pen`: `sketchPinFraction` (85%) along the curve.
+    /// - `.arrow`: near the tail (`arrowPinFraction`, 15% from start) so the arrowhead stays unobstructed.
+    /// - `.rectangle` / `.ellipse`: top-trailing corner of the drawn bounds so it never floats inside the shape.
+    /// Nil with no points.
     public static func sketchPin(for strokes: [Stroke]) -> CGPoint? {
         guard let first = strokes.first(where: { !$0.points.isEmpty }) else { return nil }
-        return point(along: [first], fraction: sketchPinFraction)
+        switch first.tool {
+        case .pen:
+            return point(along: [first], fraction: sketchPinFraction)
+        case .arrow:
+            return point(along: [first], fraction: arrowPinFraction)
+        case .rectangle, .ellipse:
+            guard let start = first.points.first?.cgPoint, let end = first.points.last?.cgPoint else { return nil }
+            let box = CGRect.spanning(start, end)
+            return CGPoint(x: box.right, y: box.top)
+        }
     }
 
     /// The point `fraction` of the way along `strokes`' total length, walked along the line as it is

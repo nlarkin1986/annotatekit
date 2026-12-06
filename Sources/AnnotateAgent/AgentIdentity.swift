@@ -24,6 +24,12 @@ public enum AgentIdentity {
     /// The agent behind a `watch` / `run` process, from its environment and its ancestors' names
     /// (nearest first); nil when nothing recognizable started it.
     public static func name(environment: [String: String], ancestors: [String]) -> String? {
+        if environment["T3CODE_THREAD_ID"] != nil
+            || environment["T3CODE_CLI_PATH"] != nil
+            || environment["T3_ACP_MCP_ENDPOINT"] != nil
+            || environment["T3CODE_DESKTOP_HOST_SCOPE"] != nil {
+            return "T3 Code"
+        }
         if environment["CLAUDECODE"] == "1" || environment["CLAUDE_CODE_ENTRYPOINT"] != nil {
             return "Claude Code"
         }
@@ -38,6 +44,7 @@ public enum AgentIdentity {
 
     static func knownName(in raw: String) -> String? {
         let lowered = raw.lowercased()
+        if lowered == "t3" || lowered.contains("t3 code") || lowered.contains("t3code") { return "T3 Code" }
         if lowered.contains("claude") { return "Claude Code" }
         if lowered.contains("cursor") { return "Cursor" }
         if lowered.contains("codex") { return "Codex" }

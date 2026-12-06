@@ -34,6 +34,8 @@ struct SendJob: @unchecked Sendable {
     let cropPadding: CGFloat
     /// Reference images per pin id, in the order picked.
     let attachments: [UUID: [UIImage]]
+    /// Optional T3 Code destination chosen on the device.
+    let t3Target: T3Target?
 }
 
 struct SendOutcome: Sendable {
@@ -106,7 +108,8 @@ extension BundleRenderer {
             app: job.app,
             device: job.device,
             screens: screens,
-            annotations: annotations
+            annotations: annotations,
+            t3Target: job.t3Target
         )
         let sessionDirectory = SessionInbox.sessionDirectory(session.id, in: job.outputDirectory)
         let prompt = PromptRenderer.render(session, sessionPath: sessionDirectory.path, completion: job.completionNote, detail: job.promptDetail)

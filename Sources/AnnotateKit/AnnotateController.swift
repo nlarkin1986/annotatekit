@@ -186,6 +186,21 @@ final class AnnotateController {
     private(set) var chrome: OverlayChrome = .review(count: 0)
     /// The stroke under the finger, in screen points; joins a pin when the finger lifts.
     private(set) var liveStroke: Stroke?
+    /// Active drawing tool for drag gestures (pen, arrow, box, circle). Tapping still selects elements.
+    private(set) var activeTool: Stroke.Tool = .pen
+    /// Shows subtle dashed outlines over selectable elements on the frozen screen (X-Ray mode).
+    private(set) var showsElementOutlines = false
+    /// Cached visible elements for the frozen screen, driving the X-Ray outlines overlay.
+    private(set) var outlineElements: [ScreenElement] = []
+    /// When enabled, selecting an element or finishing a drawing skips the keyboard and starts
+    /// live voice-to-text dictation automatically.
+    private(set) var autoVoiceEnabled = false
+    /// Native on-device speech-to-text controller for rapid voice feedback.
+    let voice = VoiceTranscriber()
+    /// Live T3 Code threads published by `annotate t3` (`.annotate/t3.json`), nil when unavailable.
+    private(set) var t3Context: T3Context?
+    /// Where the next Send should route in T3 Code (Auto, New Thread, or a specific thread).
+    private(set) var t3Target: T3Target = .auto
     private(set) var toast: Toast?
     /// The pill's measured size: its width follows the title, so the hit frame must too.
     /// Starts at the Figma "Annotate" pill (9265:14504) until the view reports.
@@ -269,6 +284,11 @@ final class AnnotateController {
     /// change it marks, since the Taptic Engine spins down between stages.
     @ObservationIgnored private lazy var tickFeedback = UIImpactFeedbackGenerator(style: .light)
     @ObservationIgnored private lazy var noticeFeedback = UINotificationFeedbackGenerator()
+    @ObservationIgnored private lazy var selectionFeedback = UISelectionFeedbackGenerator()
+    @ObservationIgnored private var voiceBaseText = ""
+    @ObservationIgnored private var voiceDraftID: UUID?
+    @ObservationIgnored private var voiceForReply = false
+    @ObservationIgnored private var voiceStartTask: Task<Void, Never>?
     @ObservationIgnored private var launchStart: Task<Void, Never>?
     @ObservationIgnored private var accessibilityWarmUp: Task<Void, Never>?
     @ObservationIgnored private var isTreeWarm = false
@@ -353,6 +373,7 @@ final class AnnotateController {
 
     func stop() {
         guard isActive else { return }
+        stopVoice()
         finishDraft()
         cancelReply()
         closeNotes()
@@ -362,6 +383,7 @@ final class AnnotateController {
         holdTask = nil
         touch = nil
         liveStroke = nil
+        outlineElements = []
         isActive = false
         introTask?.cancel()
         introTask = nil
@@ -428,6 +450,201 @@ final class AnnotateController {
         annotations.filter { $0.screen == currentScreen }
     }
 
+    // MARK: Tools, X-Ray, Voice & T3 Routing
+
+    struct TargetSummary: Equatable {
+        let icon: String
+        let title: String
+        let subtitle: String?
+    }
+
+    func setTool(_ tool: Stroke.Tool) {
+        guard activeTool != tool else { return }
+        activeTool = tool
+        selectionFeedback.selectionChanged()
+    }
+
+    func toggleElementOutlines() {
+        showsElementOutlines.toggle()
+        selectionFeedback.selectionChanged()
+        if showsElementOutlines, outlineElements.isEmpty {
+            outlineElements = mergedOutlineElements(for: currentScreen)
+        }
+    }
+
+    func toggleAutoVoice() {
+        autoVoiceEnabled.toggle()
+        selectionFeedback.selectionChanged()
+        showToast(autoVoiceEnabled ? "Auto-voice on — tap or draw, then speak" : "Auto-voice off", duration: 2.0)
+    }
+
+    func setT3Target(_ target: T3Target) {
+        guard t3Target != target else { return }
+        t3Target = target
+        selectionFeedback.selectionChanged()
+    }
+
+    var canExpandSelection: Bool {
+        guard let stack = selection, let draft, draft.isNew else { return false }
+        if stack.isAtPoint { return !stack.candidates.isEmpty }
+        return stack.index + 1 < stack.candidates.count
+    }
+
+    var canNarrowSelection: Bool {
+        guard let stack = selection, let draft, draft.isNew else { return false }
+        return !stack.isAtPoint
+    }
+
+    /// Short depth indicator for the composer's hierarchy stepper, e.g. "1/4" or "Spot".
+    var selectionStepText: String? {
+        guard let stack = selection, let draft, draft.isNew, !stack.candidates.isEmpty else { return nil }
+        if stack.isAtPoint { return "Spot" }
+        return "\(stack.index + 1)/\(stack.candidates.count)"
+    }
+
+    /// Concise header description of what the open draft targets so touch users always see the
+    /// exact SwiftUI/UIKit element, dimensions, and source location before typing or speaking.
+    var draftTargetSummary: TargetSummary? {
+        guard let draft else { return nil }
+        let pin = draft.annotation
+        let dims = "\(Int(pin.frame.width.rounded()))×\(Int(pin.frame.height.rounded()))"
+        let sourceNote = pin.source?.shortDescription
+        switch pin.kind {
+        case .element:
+            let role = pin.element?.role ?? "view"
+            let icon = Self.symbol(forRole: role)
+            let title = pin.element?.displayName(maxLabelLength: 32) ?? "Element"
+            let detail = [sourceNote, dims].compactMap { $0 }.joined(separator: " · ")
+            return TargetSummary(icon: icon, title: title, subtitle: detail.isEmpty ? nil : detail)
+        case .point:
+            let pos = "(\(Int(pin.anchor.x.rounded())), \(Int(pin.anchor.y.rounded())))"
+            let detail = [sourceNote, pos].compactMap { $0 }.joined(separator: " · ")
+            return TargetSummary(icon: "mappin.circle.fill", title: "Pinned spot", subtitle: detail)
+        case .sketch:
+            let tool = draft.strokes.first?.tool ?? activeTool
+            let (icon, name): (String, String) = switch tool {
+            case .pen: ("scribble.variable", "Freehand sketch")
+            case .arrow: ("arrow.up.right", "Arrow callout")
+            case .rectangle: ("rectangle", "Box callout")
+            case .ellipse: ("circle", "Circle callout")
+            }
+            let count = draft.strokes.count
+            let strokeDetail = count > 1 ? "\(count) marks" : dims
+            let detail = [sourceNote, strokeDetail].compactMap { $0 }.joined(separator: " · ")
+            return TargetSummary(icon: icon, title: name, subtitle: detail)
+        case .region:
+            return TargetSummary(icon: "rectangle.dashed", title: "Region", subtitle: dims)
+        }
+    }
+
+    private static func symbol(forRole role: String) -> String {
+        switch role {
+        case "button": "button.horizontal.top.press"
+        case "text", "header": "textformat"
+        case "image": "photo"
+        case "toggle": "switch.2"
+        case "slider": "slider.horizontal.3"
+        case "textField", "textView": "character.cursor.ibeam"
+        case "scrollView": "scroll"
+        case "tabBar": "dock.rectangle"
+        case "cell": "list.bullet.rectangle"
+        default: "square.dashed"
+        }
+    }
+
+    /// Starts or stops live voice-to-text dictation into the currently open comment draft.
+    func toggleVoiceForDraft() {
+        if voice.isListening {
+            stopVoice()
+        } else {
+            startVoiceForDraft()
+        }
+    }
+
+    func startVoiceForDraft() {
+        guard let current = draft else { return }
+        stopVoice()
+        window?.endEditing(true)
+        voiceBaseText = draftComment
+        voiceDraftID = current.annotation.id
+        voiceForReply = false
+        let targetID = current.annotation.id
+        voiceStartTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.voice.start(
+                onTranscript: { [weak self] spoken in
+                    guard let self, self.draft?.annotation.id == targetID else { return }
+                    let merged = VoiceTranscriptFormatter.merge(prefix: self.voiceBaseText, dictated: spoken)
+                    self.draftComment = merged
+                    self.draft?.annotation.dictated = true
+                },
+                onError: { [weak self] message in
+                    self?.showToast(message, duration: 3.5)
+                }
+            )
+        }
+    }
+
+    /// Starts or stops live voice-to-text dictation into the active agent-question reply card.
+    func toggleVoiceForReply() {
+        if voice.isListening {
+            stopVoice()
+            return
+        }
+        guard let reply = replyDraft else { return }
+        stopVoice()
+        window?.endEditing(true)
+        voiceBaseText = reply.text
+        voiceDraftID = nil
+        voiceForReply = true
+        let targetPin = reply.pin
+        voiceStartTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.voice.start(
+                onTranscript: { [weak self] spoken in
+                    guard let self, self.replyDraft?.pin == targetPin else { return }
+                    let merged = VoiceTranscriptFormatter.merge(prefix: self.voiceBaseText, dictated: spoken)
+                    self.replyDraft?.text = merged
+                },
+                onError: { [weak self] message in
+                    self?.showToast(message, duration: 3.5)
+                }
+            )
+        }
+    }
+
+    /// One-tap voice feedback from the review bar: drops a screen-centered feedback note and starts
+    /// live dictation immediately without needing to select an element first.
+    func startQuickVoiceNote() {
+        finishDraft()
+        cancelReply()
+        selection = nil
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let side = Self.spotSize
+        let spot = CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side).clipped(to: bounds)
+        var pin = Annotation(
+            index: 0,
+            screen: currentScreen,
+            kind: .point,
+            anchor: AnnotationPoint(center),
+            frame: AnnotationRect(spot),
+            source: SourceResolver.resolve(frame: spot, in: AnnotatableRegistry.shared.visible(in: bounds))
+        )
+        pin.nearbyText = ScreenOutline.nearbyText(for: spot, in: elements(for: currentScreen))
+        pin.intent = .fix
+        pin.dictated = true
+        draft = Draft(annotation: pin, isNew: true)
+        startVoiceForDraft()
+    }
+
+    func stopVoice() {
+        voiceStartTask?.cancel()
+        voiceStartTask = nil
+        voice.stop()
+        voiceDraftID = nil
+        voiceForReply = false
+    }
+
     // MARK: Pointer
 
     /// Every change of the overlay's touch; the first call of a touch is its touch-down.
@@ -443,9 +660,13 @@ final class AnnotateController {
             touch = track
             holdTask?.cancel()
             holdTask = nil
-            liveStroke = Stroke(tool: .pen, points: [AnnotationPoint(start), AnnotationPoint(location)])
+            liveStroke = Stroke(tool: activeTool, points: [AnnotationPoint(start), AnnotationPoint(location)])
         case .draw:
-            appendToLiveStroke(location)
+            if activeTool == .pen {
+                appendToLiveStroke(location)
+            } else {
+                liveStroke?.points = [AnnotationPoint(start), AnnotationPoint(location)]
+            }
         case .hold, .tap:
             // A hold already dropped its spot; moving afterwards doesn't turn it into a stroke
             return
@@ -468,9 +689,13 @@ final class AnnotateController {
         switch intent {
         case .draw:
             // A fast flick can end before any change crossed the threshold: start the stroke here
-            var stroke = liveStroke ?? Stroke(tool: .pen, points: [AnnotationPoint(start)])
-            if stroke.points.last != AnnotationPoint(location) {
-                stroke.points.append(AnnotationPoint(location))
+            var stroke = liveStroke ?? Stroke(tool: activeTool, points: [AnnotationPoint(start)])
+            if stroke.tool == .pen {
+                if stroke.points.last != AnnotationPoint(location) {
+                    stroke.points.append(AnnotationPoint(location))
+                }
+            } else {
+                stroke.points = [AnnotationPoint(start), AnnotationPoint(location)]
             }
             liveStroke = nil
             commitStroke(stroke)
@@ -507,15 +732,17 @@ final class AnnotateController {
         let candidates = ElementScanner.candidates(at: point, excluding: window)
             + AnnotatableRegistry.shared.visible(in: bounds).map(\.candidate)
         let stack = SelectionStack(candidates: candidates, at: point, screenArea: bounds.area)
-        // Spots come only from a hold; a tap on nothing distinct does nothing
-        guard stack.current != nil else {
-            selection = nil
-            return
-        }
+        // Never leave a tap feeling broken on custom/3D canvases: if no small element sits under the
+        // finger, drop a targeted spot pin and keep `stack` so the user can step up (`↑ Parent`) to
+        // any enclosing container or `.annotatable()` view in one tap.
         selection = stack
         var pin = annotation(for: stack, updating: nil)
         pin.intent = .fix
         draft = Draft(annotation: pin, isNew: true)
+        selectionFeedback.selectionChanged()
+        if autoVoiceEnabled {
+            startVoiceForDraft()
+        }
     }
 
     /// ↑ (`expand`) / ↓ — retarget the unsaved pin: element → enclosing containers.
@@ -525,6 +752,7 @@ final class AnnotateController {
         selection = stack
         current.annotation = annotation(for: stack, updating: current.annotation)
         draft = current
+        selectionFeedback.selectionChanged()
     }
 
     private func beginTouch(at start: CGPoint) {
@@ -564,6 +792,9 @@ final class AnnotateController {
         )
         sketch.intent = .fix
         draft = Draft(annotation: sketch, isNew: true, history: StrokeHistory(opening: [stroke]))
+        if autoVoiceEnabled {
+            startVoiceForDraft()
+        }
     }
 
     /// Drops a spot pin at the touch-down point. Needs no scan: a spot is pinned to the pixel.
@@ -584,6 +815,9 @@ final class AnnotateController {
         pin.intent = .fix
         draft = Draft(annotation: pin, isNew: true)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if autoVoiceEnabled {
+            startVoiceForDraft()
+        }
     }
 
     // MARK: Draft editing
@@ -629,8 +863,9 @@ final class AnnotateController {
         draft?.images.removeAll { $0.id == id }
     }
 
-    /// ↑: saves only once there's a comment, so the button and key agree with `chrome`.
+    /// ↑: stops any active voice capture and saves once there's a comment.
     func submitDraft() {
+        stopVoice()
         guard case .composing(canSubmit: true) = chrome else { return }
         saveDraft()
     }
@@ -638,6 +873,7 @@ final class AnnotateController {
     /// × (undo's place once there's nothing left to undo): a new pin is dropped, a reopened one is
     /// deleted.
     func discardDraft() {
+        stopVoice()
         guard let current = draft else { return }
         if !current.isNew { removeAnnotation(id: current.annotation.id) }
         clearDraft()
@@ -645,6 +881,7 @@ final class AnnotateController {
 
     /// Saves the draft as a pin, or drops it when there is nothing to act on.
     func saveDraft() {
+        stopVoice()
         guard var current = draft else { return }
         defer { clearDraft() }
         current.annotation.comment = draftComment
@@ -829,6 +1066,7 @@ final class AnnotateController {
     /// Writes the reply into the session's replies.json off the main thread and shows the pin as
     /// answered at once; the Mac side delivers it to the agent.
     func submitReply() {
+        stopVoice()
         guard case .replying(canSubmit: true) = chrome, let reply = replyDraft, let batch = lastSend else { return }
         let text = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let pinReply = PinReply(index: reply.pin, text: text)
@@ -871,6 +1109,7 @@ final class AnnotateController {
     }
 
     func cancelReply() {
+        stopVoice()
         replyDraft = nil
     }
 
@@ -940,7 +1179,8 @@ final class AnnotateController {
             includesHiRes: options.includesHiResScreens,
             keepSessions: options.keepsSessions,
             cropPadding: Self.cropPadding,
-            attachments: attachmentImages.filter { outgoingIDs.contains($0.key) }.mapValues { $0.map(\.image) }
+            attachments: attachmentImages.filter { outgoingIDs.contains($0.key) }.mapValues { $0.map(\.image) },
+            t3Target: t3Context != nil ? t3Target : nil
         )
 
         // These pins are the ones the agent will report on; the previous Send's results are gone
@@ -1361,6 +1601,7 @@ final class AnnotateController {
     }
 
     private func clearDraft() {
+        stopVoice()
         cancelPendingTap()
         draft = nil
         selection = nil
@@ -1524,6 +1765,21 @@ final class AnnotateController {
         frozenOutline = (index, normalized)
         keyboardLayoutMatch = nil
         if captured.elements == nil { screens[index]?.elements = normalized }
+        outlineElements = mergedOutlineElements(for: index)
+    }
+
+    /// Visible elements plus `.annotatable()` registrations, filtered to crisp non-fullscreen boxes
+    /// for the X-Ray element-outlines overlay.
+    private func mergedOutlineElements(for index: Int) -> [ScreenElement] {
+        let base = elements(for: index)
+        let registered = AnnotatableRegistry.shared.visible(in: bounds).map { reg in
+            ScreenElement(role: "view", label: reg.name ?? SourceLocation.fileStem(reg.file), frame: AnnotationRect(reg.frame))
+        }
+        let maxArea = max(bounds.area * 0.55, 1)
+        return (base + registered).filter { item in
+            let rect = item.frame.cgRect
+            return rect.width >= 12 && rect.height >= 12 && rect.area <= maxArea
+        }
     }
 
     /// The comment keyboard: `keyboardTop` keeps the card above it, and live scans wait until it's
@@ -1717,18 +1973,25 @@ final class AnnotateController {
             : nil
         presenceTask = Task { [weak self] in
             while !Task.isCancelled {
-                let (presence, age) = await Task.detached(priority: .utility) { () -> (AgentPresence?, TimeInterval?) in
+                let (presence, age, t3) = await Task.detached(priority: .utility) { () -> (AgentPresence?, TimeInterval?, T3Context?) in
                     if let beacon, let data = try? AnnotationSession.encoder.encode(beacon) {
                         try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
                         try? data.write(to: output.appendingPathComponent(AgentPresenceFile.appFile), options: .atomic)
                     }
-                    return (AgentPresenceFile.read(in: output), AgentPresenceFile.heartbeatAge(in: output))
+                    return (
+                        AgentPresenceFile.read(in: output),
+                        AgentPresenceFile.heartbeatAge(in: output),
+                        T3Context.read(in: output)
+                    )
                 }.value
                 guard let self, !Task.isCancelled else { return }
                 // Not `!=`: `updatedAt` moves with every heartbeat, so that reassigned `agent` every few
                 // seconds and redrew the pill, hint line and sheets while idle
                 if !Self.isSamePresence(self.agent, presence) {
                     self.agent = presence
+                }
+                if !Self.isSameT3Context(self.t3Context, t3) {
+                    self.t3Context = t3
                 }
                 let link = AgentLink.resolve(hasRead: true, presence: presence, heartbeatAge: age)
                 if self.agentLink != link {
@@ -1737,6 +2000,13 @@ final class AnnotateController {
                 try? await Task.sleep(for: .seconds(AgentPresenceFile.interval))
             }
         }
+    }
+
+    private static func isSameT3Context(_ lhs: T3Context?, _ rhs: T3Context?) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+        return lhs.project == rhs.project
+            && lhs.defaultThreadID == rhs.defaultThreadID
+            && lhs.threads == rhs.threads
     }
 
     /// Equal but for `updatedAt`, which nothing displays: freshness comes from the file's date

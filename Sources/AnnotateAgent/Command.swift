@@ -26,6 +26,7 @@ public enum Command: Equatable, Sendable {
     case mcp
     case watch(once: Bool)
     case run(fresh: Bool, permissionMode: String, claudeArguments: [String])
+    case t3(T3Options)
     case status(sessionID: String, state: SessionStatus.State, message: String?)
     case acknowledge(sessionID: String, pins: [Int])
     case resolve(sessionID: String, pin: Int, summary: String?)
@@ -34,6 +35,41 @@ public enum Command: Equatable, Sendable {
     case list
     case hookStop
     case help
+
+    /// Parsed flags for `annotate t3` (kept portable even on platforms without Process).
+    public struct T3Options: Equatable, Sendable {
+        public var threadTarget: T3Target
+        public var title: String?
+        public var provider: String?
+        public var model: String?
+        public var modelOptions: [String]
+        public var worktree: String?
+        public var branch: String?
+        public var waitForCompletion: Bool
+        public var t3Executable: String?
+
+        public init(
+            threadTarget: T3Target = .auto,
+            title: String? = nil,
+            provider: String? = nil,
+            model: String? = nil,
+            modelOptions: [String] = [],
+            worktree: String? = nil,
+            branch: String? = nil,
+            waitForCompletion: Bool = true,
+            t3Executable: String? = nil
+        ) {
+            self.threadTarget = threadTarget
+            self.title = title
+            self.provider = provider
+            self.model = model
+            self.modelOptions = modelOptions
+            self.worktree = worktree
+            self.branch = branch
+            self.waitForCompletion = waitForCompletion
+            self.t3Executable = t3Executable
+        }
+    }
 
     public struct Invocation: Equatable, Sendable {
         public var command: Command
@@ -52,6 +88,10 @@ public enum Command: Equatable, Sendable {
                                        (for a Monitor or background watcher)
           annotate run [--fresh] [--permission-mode acceptEdits] [-- <extra claude args>]
                                        run `claude -p` for every new session, unattended
+          annotate t3 [--thread <id|auto|new>] [--title <title>] [--provider <id>] [--model <slug>]
+                      [--option <k=v>] [--worktree <ref>] [--branch <name>] [--no-wait] [--t3-bin <path>]
+                                       bridge sessions and replies straight into T3 Code threads and
+                                       publish live project threads to the iOS overlay
           annotate status <id|latest> <working|done|failed> [message]
                                        report progress back to the app
           annotate ack <id|latest> <pin> [pin…]
@@ -132,6 +172,8 @@ public enum Command: Equatable, Sendable {
             let fresh = remaining.contains("--fresh")
             try expectEmpty(remaining.filter { $0 != "--fresh" })
             return Invocation(command: .run(fresh: fresh, permissionMode: mode, claudeArguments: passthrough), directory: directory)
+        case "t3":
+            return Invocation(command: .t3(try parseT3(rest)), directory: directory)
         case "status":
             guard rest.count >= 2 else { throw ParseError.missingArguments("annotate status <id|latest> <working|done|failed> [message]") }
             guard let state = SessionStatus.State(rawValue: rest[1]), SessionStatus.State.reportable.contains(state) else {
@@ -177,6 +219,52 @@ public enum Command: Equatable, Sendable {
     private static func parsePin(_ token: String) throws -> Int {
         guard let pin = Int(token), pin > 0 else { throw ParseError.invalidPin(token) }
         return pin
+    }
+
+    /// `t3 [--thread <id|auto|new>] [--title <title>] [--provider <id>] [--model <slug>] [--option <k=v>] [--worktree <ref>] [--branch <name>] [--no-wait] [--t3-bin <path>]`
+    private static func parseT3(_ rest: [String]) throws -> T3Options {
+        var options = T3Options()
+        var index = 0
+        while index < rest.count {
+            let token = rest[index]
+            func nextValue() throws -> String {
+                guard index + 1 < rest.count else { throw ParseError.missingValue(token) }
+                index += 1
+                return rest[index]
+            }
+            switch token {
+            case "--thread":
+                let value = try nextValue()
+                switch value {
+                case "auto", "latest":
+                    options.threadTarget = .auto
+                case "new":
+                    options.threadTarget = .newThread
+                default:
+                    options.threadTarget = .thread(id: value)
+                }
+            case "--title":
+                options.title = try nextValue()
+            case "--provider":
+                options.provider = try nextValue()
+            case "--model":
+                options.model = try nextValue()
+            case "--option":
+                options.modelOptions.append(try nextValue())
+            case "--worktree":
+                options.worktree = try nextValue()
+            case "--branch":
+                options.branch = try nextValue()
+            case "--no-wait":
+                options.waitForCompletion = false
+            case "--t3-bin":
+                options.t3Executable = try nextValue()
+            default:
+                throw ParseError.unknown(token)
+            }
+            index += 1
+        }
+        return options
     }
 
     /// `ask <id|latest> <pin> <question…> [--wait <seconds>]`; --wait may sit anywhere after `ask`.
@@ -263,6 +351,35 @@ public enum Command: Equatable, Sendable {
             return 0
             #else
             writeError("annotate run isn't supported on this platform")
+            return 1
+            #endif
+
+        case .t3(let t3Options):
+            #if os(macOS) || os(Linux)
+            let projectRoot = output.deletingLastPathComponent()
+            let runnerOptions = T3Runner.Options(
+                threadTarget: t3Options.threadTarget,
+                title: t3Options.title,
+                provider: t3Options.provider,
+                model: t3Options.model,
+                modelOptions: t3Options.modelOptions,
+                worktree: t3Options.worktree,
+                branch: t3Options.branch,
+                waitForCompletion: t3Options.waitForCompletion,
+                t3Executable: t3Options.t3Executable
+            )
+            let runner = T3Runner(workingDirectory: projectRoot, options: runnerOptions)
+            let runtime = makeRuntime(output: output, feed: feed, devices: invocation.devices) {
+                AgentPresence(agent: "T3 Code", mode: .push, via: "t3")
+            }
+            let background = Task { await runtime.run() }
+            writeError("annotate t3: bridging \(output.path) → T3 Code (\(projectRoot.lastPathComponent))")
+            await runner.serve(feed: feed) { writeError($0) }
+            background.cancel()
+            await background.value
+            return 0
+            #else
+            writeError("annotate t3 isn't supported on this platform")
             return 1
             #endif
 

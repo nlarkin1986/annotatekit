@@ -165,6 +165,12 @@ public enum PromptRenderer {
             let tools = sketch.strokes.map(\.tool.rawValue).joined(separator: ", ")
             let what = annotation.kind == .sketch ? "Drawn on the screen" : "Sketch of the desired layout drawn"
             lines.append("\(indent)\(what) in red (\(tools)); see the crop")
+            for cue in shapeGeometryCues(for: annotation) {
+                lines.append("\(indent)\(cue)")
+            }
+        }
+        if annotation.dictated == true {
+            lines.append("\(indent)(Dictated via voice-to-text — interpret minor speech homophones in context of the UI)")
         }
         if detail != .compact, !annotation.nearbyText.isEmpty {
             lines.append("\(indent)Nearby text: " + annotation.nearbyText.map { "\"\($0)\"" }.joined(separator: ", "))
@@ -209,6 +215,76 @@ public enum PromptRenderer {
         case .enclosing:
             return "inside \(name ?? "the view") at \(location)"
         }
+    }
+
+    /// Renders a T3 Code–optimized message wrapping the standard session prompt with explicit visual
+    /// inspection instructions and `annotate` CLI status-reporting commands so the T3 agent updates
+    /// the device live while working.
+    public static func renderForT3(
+        _ session: AnnotationSession,
+        sessionPath: String,
+        annotateCommand: String = "annotate",
+        detail: PromptDetail = .standard,
+        completion: String? = "When you're done, mark each pin resolved/dismissed and finish with `annotate status <id> done \"<one-line summary>\"`."
+    ) -> String {
+        let base = sessionPath.hasSuffix("/") ? sessionPath : sessionPath + "/"
+        var lines: [String] = []
+        lines.append("## In-App Visual Feedback (AnnotateKit → T3 Code)")
+        lines.append("")
+        let standard = render(session, sessionPath: sessionPath, completion: nil, detail: detail)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        lines.append(standard)
+        lines.append("")
+        lines.append("### T3 Code Agent Workflow")
+        let screenPaths = session.screens.compactMap { screen -> String? in
+            guard !session.annotations(on: screen).isEmpty, let annotated = screen.annotatedImage else { return nil }
+            return "`\(base)\(annotated)`"
+        }
+        if !screenPaths.isEmpty {
+            lines.append("1. Inspect the annotated screenshot(s) first: " + screenPaths.joined(separator: ", ") + " (plus per-pin crops listed above).")
+        }
+        lines.append("2. As you work, update the iOS device pill live using `\(annotateCommand)`:")
+        lines.append("   - Start a pin: `\(annotateCommand) ack \(session.id) <n>`")
+        lines.append("   - Finish a pin: `\(annotateCommand) resolve \(session.id) <n> \"what changed\"` (or `\(annotateCommand) dismiss \(session.id) <n> \"why not\"`)")
+        lines.append("   - Ask the user on the device if ambiguous: `\(annotateCommand) ask \(session.id) <n> \"question\"`")
+        lines.append("   - Finish the session: `\(annotateCommand) status \(session.id) done \"<one-line summary>\"`")
+        if let completion, !completion.isEmpty {
+            lines.append("")
+            lines.append(completion)
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Precise screen-space geometry hints for structured shape strokes (arrows, boxes, ellipses)
+    /// so coding agents know exact start→end targets without guessing from pixels alone.
+    static func shapeGeometryCues(for annotation: Annotation) -> [String] {
+        let screenStrokes = annotation.sketchInScreenPoints
+        var cues: [String] = []
+        for stroke in screenStrokes {
+            guard let start = stroke.points.first, let end = stroke.points.last else { continue }
+            switch stroke.tool {
+            case .pen:
+                continue
+            case .arrow:
+                let dx = end.x - start.x
+                let dy = end.y - start.y
+                let dxSign = dx >= 0 ? "+" : ""
+                let dySign = dy >= 0 ? "+" : ""
+                cues.append(
+                    "Arrow from (\(num(start.x)), \(num(start.y))) → (\(num(end.x)), \(num(end.y))) "
+                        + "(Δx=\(dxSign)\(num(dx)), Δy=\(dySign)\(num(dy)) pt)"
+                )
+            case .rectangle:
+                let x = min(start.x, end.x), y = min(start.y, end.y)
+                let w = abs(end.x - start.x), h = abs(end.y - start.y)
+                cues.append("Box at (\(num(x)), \(num(y)), \(num(w))×\(num(h)))")
+            case .ellipse:
+                let x = min(start.x, end.x), y = min(start.y, end.y)
+                let w = abs(end.x - start.x), h = abs(end.y - start.y)
+                cues.append("Circle/ellipse at (\(num(x)), \(num(y)), \(num(w))×\(num(h)))")
+            }
+        }
+        return cues
     }
 
     /// Whole numbers without ".0", one decimal otherwise.

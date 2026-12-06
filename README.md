@@ -92,7 +92,8 @@ The app's iOS deployment target must be 17.0 or later (Expo: `ios.deploymentTarg
 
 | Agent | Setup |
 |---|---|
-| **Claude Code** (recommended) | `claude --dangerously-load-development-channels plugin:annotate@annotatekit`. Sends arrive in your open session, even while it's idle. |
+| **T3 Code** (first-class bridge) | Run `annotate t3` in the project root. Publishes live project threads to the iOS overlay, routes Sends to the active thread, a picked thread, or a new T3 thread, forwards device replies, and reports completion automatically. |
+| **Claude Code** | `claude --dangerously-load-development-channels plugin:annotate@annotatekit`. Sends arrive in your open session, even while it's idle. |
 | **Claude Code, no flags** | Run `/annotate-watch`. |
 | **Cursor, Codex, VS Code, any MCP client** | Add `annotate mcp` (below) and ask the agent to *"keep calling annotation_wait"*. |
 | **Unattended** | `annotate run` in the project root runs `claude -p` per send. |
@@ -177,19 +178,24 @@ into a check when the agent resolves it. Agents report per pin with MCP tools or
 
 The plugin's Stop hook keeps Claude from ending its turn while a send still shows as in progress.
 
-## Gestures
+## Gestures & Studio Controls
 
-| Action | Gesture |
+| Action | Control / Gesture |
 |---|---|
 | Enter annotate mode | **Annotate** pill, `Annotate.start()`, or launch with `ANNOTATE=1` |
-| Draw | Drag anywhere |
-| Select an element | Tap |
-| Pin an exact spot | Hold for half a second |
-| Save a note | Type, then **↑** on the card |
+| Switch drawing tool | Top Liquid Glass dock: **Pen**, **Arrow**, **Box**, or **Circle** (`⌘1`–`⌘4`) |
+| Draw | Drag anywhere with the active tool |
+| Select an element | Tap (tapping empty/3D space drops a spot pin); use **↑ / ↓** buttons on the card to walk parent/child containers |
+| X-Ray element outlines | Tap the **viewfinder** button on the top dock (`⌘E`) to reveal selectable view frames |
+| Quick voice-to-text | Tap or hold the **Mic** button on the comment/reply card, tap the **Mic** on the review bar for an instant screen voice note, or toggle **Auto-Voice** (`waveform`) on the top dock |
+| Route to a T3 Code thread | Tap the **T3** pill under the top dock to pick Auto, New T3 Thread, or any active thread |
+| Save a note | Type or dictate, then **↑** on the card |
 | Undo / redo a stroke | The card's undo and redo buttons; **×** discards the note |
 | Review notes | Tap the note count on the bar |
-| Send | **↑** on the bar |
+| Send | **↑** on the bar (`⌘↩`) |
 | Leave annotate mode | **‹** on the bar (your notes are kept) |
+
+> **Voice-to-text setup:** Add `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` to your Debug `Info.plist`. AnnotateKit checks for both keys at runtime before touching speech/audio APIs and compiles completely to no-ops in Release builds.
 
 To annotate another screen, leave annotate mode, navigate, and come back. One send carries every
 screen.

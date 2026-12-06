@@ -23,6 +23,9 @@ public struct AnnotationSession: Codable, Sendable, Equatable {
     /// One entry per freeze-frame captured while annotating (entering annotate mode captures one).
     public var screens: [Screen]
     public var annotations: [Annotation]
+    /// Optional T3 Code destination chosen in the app (active thread, specific thread, or new thread).
+    /// Additive and optional so bundles from older builds still decode cleanly.
+    public var t3Target: T3Target?
 
     public init(
         id: String,
@@ -30,7 +33,8 @@ public struct AnnotationSession: Codable, Sendable, Equatable {
         app: AppInfo,
         device: DeviceInfo,
         screens: [Screen],
-        annotations: [Annotation]
+        annotations: [Annotation],
+        t3Target: T3Target? = nil
     ) {
         self.schemaVersion = Self.currentSchemaVersion
         self.id = id
@@ -39,6 +43,7 @@ public struct AnnotationSession: Codable, Sendable, Equatable {
         self.device = device
         self.screens = screens
         self.annotations = annotations
+        self.t3Target = t3Target
     }
 
     public func annotations(on screen: Screen) -> [Annotation] {
@@ -214,6 +219,9 @@ public struct Annotation: Codable, Sendable, Equatable, Identifiable {
     /// What the user wants done with this pin. Optional so bundles from older builds still decode;
     /// nil means `.fix`.
     public var intent: AnnotationIntent?
+    /// True when the comment was captured via built-in voice-to-text dictation. Optional so older
+    /// bundles still decode cleanly.
+    public var dictated: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -230,7 +238,8 @@ public struct Annotation: Codable, Sendable, Equatable, Identifiable {
         nearbyText: [String] = [],
         crop: String? = nil,
         attachments: [String]? = nil,
-        intent: AnnotationIntent? = nil
+        intent: AnnotationIntent? = nil,
+        dictated: Bool? = nil
     ) {
         self.id = id
         self.index = index
@@ -247,6 +256,7 @@ public struct Annotation: Codable, Sendable, Equatable, Identifiable {
         self.crop = crop
         self.attachments = attachments
         self.intent = intent
+        self.dictated = dictated
     }
 
     /// True when there is nothing for an agent to act on.

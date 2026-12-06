@@ -51,6 +51,9 @@ struct OverlayRoot: View {
             if controller.isActive {
                 ActiveOverlay(controller: controller, chromeTop: chromeTop)
                     .transition(.opacity.animation(Self.backdropFade))
+                // Top studio dock (drawing tools, X-Ray outlines, Auto-Voice, T3 thread route)
+                TopToolDock(controller: controller)
+                    .transition(topDockEntrance)
                 // A sibling rather than part of ActiveOverlay so it gets its own entrance: only the
                 // views an `if` inserts run a transition, never their children
                 BottomChrome(controller: controller, chromeTop: $chromeTop)
@@ -93,6 +96,11 @@ struct OverlayRoot: View {
         guard !reduceMotion else { return .opacity }
         return .offset(y: Self.chromeEntranceOffset).combined(with: .opacity)
     }
+
+    private var topDockEntrance: AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .offset(y: -Self.chromeEntranceOffset).combined(with: .opacity)
+    }
 }
 
 /// The bottom chrome: the reply card or comment card, otherwise the hint line and the
@@ -104,10 +112,9 @@ private struct BottomChrome: View {
     /// A card over the keyboard: 8pt from the screen sides and 8pt above the keyboard (Figma
     /// 9276:27184: `pb-[8px] px-[8px]`).
     private static let keyboardInset: CGFloat = 8
-    /// The review bar, and a card with no keyboard up: 34pt from the screen sides (Figma 9276:27550 /
-    /// 9276:27098: `px-[34px]`). The bottom has no extra gap: Figma's `pb-[34px]` is the home-indicator
-    /// inset, which `screenChromeBottom` already is.
-    private static let screenInset: CGFloat = 34
+    /// The review bar, and a card with no keyboard up: 24pt from the screen sides so the quick
+    /// voice button + count capsule + send button breathe comfortably on every iPhone width.
+    private static let screenInset: CGFloat = 24
     /// Space between the hint line's bottom and the review bar's top (Figma 9272:17120:
     /// `bottom-[110px]` = 34 inset + 60 bar + 16).
     private static let hintGap: CGFloat = 16
@@ -274,6 +281,11 @@ private struct ActiveOverlay: View {
 
             // Figma layer order: Overlay (dim + glow), then the gradient, then pins and chrome
             bottomFrost
+
+            if controller.showsElementOutlines {
+                ElementXRayLayer(elements: controller.outlineElements, size: bounds.size)
+                    .transition(.opacity)
+            }
 
             captureLayer
 

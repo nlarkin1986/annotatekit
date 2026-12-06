@@ -25,6 +25,8 @@ decode them without UIKit.
   agent.json               who is listening (merged presence; see below)
   agents/<pid>.json        one heartbeat per running `annotate` process
   hub.json                 which process merges presence and mirrors devices
+  t3.json                  T3 Code bridge only: live project thread directory (`T3Context`), mirrored to devices
+  t3-sessions.json         T3 Code bridge only: maps session ids to their T3 thread ids for reply routing
   app.json                 device only: the running build (AppBeacon)
   sessions/<id>/
     session.json           the bundle (AnnotationSession); written LAST, so its presence = complete
@@ -58,6 +60,7 @@ Session ids are sortable UTC timestamps plus a short suffix: `20261028-141502-a1
 | `device` | DeviceInfo | `model`, `systemName`, `systemVersion`, `isSimulator`, `screen` (size), `scale`, `colorScheme`, `contentSize` ("L", "AX2"…), `orientation` |
 | `screens` | [Screen] | `index`, `capturedAt`, `size`, `image`, `annotatedImage`, `hiResImage` (paths relative to the session folder), `elements` (visible-text outline: `role`, `label`, `frame`) |
 | `annotations` | [Annotation] | one per pin (below) |
+| `t3Target` | T3Target, optional | `mode` (`auto` · `new` · `thread`), `threadID`, `threadTitle`; chosen on the device when `t3.json` is present |
 
 **`Annotation`:**
 
@@ -78,6 +81,7 @@ Session ids are sortable UTC timestamps plus a short suffix: `20261028-141502-a1
 | `nearbyText` | [String] | visible text around the frame, nearest first |
 | `crop` | String, optional | path of the crop |
 | `attachments` | [String], optional | paths of reference images |
+| `dictated` | Bool, optional | `true` when the note was captured via in-app voice-to-text dictation |
 
 ## prompt.md
 

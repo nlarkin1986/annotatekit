@@ -144,37 +144,40 @@ public enum LauncherStatus: Equatable, Sendable {
     }
 
     public var title: String {
+        title(agent: nil)
+    }
+
+    /// One-line pill title naming the connected agent when known (e.g. "Delivered to T3 Code"),
+    /// falling back to "Claude" when nil to match the default Figma frames.
+    public func title(agent: String?) -> String {
+        let name = agent.map(ReviewHint.displayName) ?? "Claude"
         switch self {
         case .idle(let pending):
             // No Figma frame for pending > 0: open question for the user, shipped as "Annotate · N"
-            pending > 0 ? "\(Self.idleTitle) · \(pending)" : Self.idleTitle
+            return pending > 0 ? "\(Self.idleTitle) · \(pending)" : Self.idleTitle
         case .delivery(let stage):
             switch stage {
             case .sent(let count):
-                Self.sentTitle(count)
-            // delivered and received follow the Figma hint line (9273:18006, 9273:18101) instead of the old
-            // toasts; the launcher has no agent input, so they keep a fixed "Claude". No Figma frame for the
-            // rest: copy reused or shortened from the old delivery toasts so it fits the one-line pill.
-            // unclaimed, notSaved and failed-with-message are new wording.
+                return Self.sentTitle(count)
             case .unclaimed:
-                "Not picked up yet"
+                return "Not picked up yet"
             case .delivered:
-                "Delivered to Claude"
+                return "Delivered to \(name)"
             case .received:
-                "Claude looking at it"
+                return "\(name) looking at it"
             case .working(let message):
-                Self.cleaned(message) ?? "Claude is working"
+                return Self.cleaned(message) ?? "\(name) is working"
             case .question(let pin):
                 // No Figma frame; the agent asked about one pin (annotation_ask / annotate ask)
-                "Question on note \(pin)"
+                return "Question on note \(pin)"
             case .done(let message):
-                Self.cleaned(message).map { "Done · \($0)" } ?? "Done"
+                return Self.cleaned(message).map { "Done · \($0)" } ?? "Done"
             case .failed(let message):
-                Self.cleaned(message).map { "Couldn't finish · \($0)" } ?? "Claude couldn't finish"
+                return Self.cleaned(message).map { "Couldn't finish · \($0)" } ?? "\(name) couldn't finish"
             case .notSaved:
-                "Couldn't save · prompt copied"
+                return "Couldn't save · prompt copied"
             case .noAgent:
-                "Saved · no agent connected"
+                return "Saved · no agent connected"
             }
         }
     }
