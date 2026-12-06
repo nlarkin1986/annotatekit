@@ -72,8 +72,11 @@ public actor DeviceMirror {
     /// Sessions kept in the Mac's folder past the history window, like the app's own default
     /// (`AnnotateOptions.keepsSessions`): on a device the app prunes its container, not the Mac copy.
     static let keptSessions = 30
-    /// Re-list devices and their apps this often.
-    static let discoveryInterval: TimeInterval = 20
+    /// Re-list paired devices (fast local CoreDevice lookup, ~40ms) so a phone waking from sleep
+    /// reconnects within seconds instead of waiting 20s.
+    static let discoveryInterval: TimeInterval = 4
+    /// Re-list developer apps on an already-known reachable device this often.
+    static let appsDiscoveryInterval: TimeInterval = 30
     /// An app whose `app.json` hasn't changed in this long counts as closed. Wide enough that a
     /// slow multi-screen bundle upload over Wi-Fi never demotes an active device out of hot mode.
     static let openWindow: TimeInterval = 30
@@ -126,6 +129,7 @@ public actor DeviceMirror {
     let log: @Sendable (String) -> Void
 
     private var lastDiscovery: Date = .distantPast
+    private var lastAppsDiscovery: [String: Date] = [:]
     private var targets: [Target: TargetState] = [:]
     private var deviceNames: [String: String] = [:]
     private var backoffUntil: [String: Date] = [:]
@@ -250,8 +254,18 @@ public actor DeviceMirror {
         var queryable: [RemoteDevice] = []
         for device in devices {
             deviceNames[device.id] = device.name
-            guard device.isReachable else { continue }
+            guard device.isReachable else {
+                // Clear apps timestamp so the moment this phone wakes up, we re-discover its apps immediately.
+                lastAppsDiscovery[device.id] = nil
+                continue
+            }
             if let until = backoffUntil[device.id], until > now {
+                live.formUnion(targets.keys.filter { $0.device == device.id })
+                continue
+            }
+            let lastApps = lastAppsDiscovery[device.id] ?? .distantPast
+            if now.timeIntervalSince(lastApps) < Self.appsDiscoveryInterval,
+               targets.keys.contains(where: { $0.device == device.id }) {
                 live.formUnion(targets.keys.filter { $0.device == device.id })
                 continue
             }
@@ -282,6 +296,7 @@ public actor DeviceMirror {
                 continue
             }
             backoffUntil[deviceID] = nil
+            lastAppsDiscovery[deviceID] = finished
             for app in apps {
                 let target = Target(device: deviceID, app: app)
                 live.insert(target)
